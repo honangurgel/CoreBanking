@@ -167,15 +167,25 @@ A API aceita access tokens JWT assinados com RS256 por um provedor OIDC, validan
 
 Sem token válido, as rotas protegidas respondem `401`; sem o perfil exigido, `403`. Além do perfil, as rotas de clientes e contas exigem os vínculos descritos abaixo. Os perfis e vínculos não substituem gestão de credenciais ou proteção contra abuso.
 
-Para experimentar com Keycloak local e gratuito, defina credenciais temporárias em variáveis de ambiente e execute o perfil opcional:
+Para experimentar com Keycloak local e gratuito, crie um arquivo `.env.identity` ignorado pelo Git, com credenciais locais não vazias e distintas:
 
-```powershell
-$env:KEYCLOAK_ADMIN_USER = '<usuario-admin-local>'
-$env:KEYCLOAK_ADMIN_PASSWORD = '<senha-admin-local>'
-docker compose --profile identity up -d keycloak
+```text
+KEYCLOAK_ADMIN_USER=<usuario-admin-local>
+KEYCLOAK_ADMIN_PASSWORD=<senha-admin-local>
+KEYCLOAK_DB_PASSWORD=<senha-banco-keycloak>
 ```
 
-O Keycloak usa armazenamento de desenvolvimento efêmero: recriar ou remover o container perde a configuração. No console `http://localhost:8080`, crie um realm `corebanking`, os três realm roles acima e um client para obter access tokens. Configure mappers no client scope para incluir no **access token**: a audiência `corebanking-api` e os realm roles na claim multivalorada `roles` (não no ID token). Atribua ao usuário ou service account os roles apropriados e confirme as claims emitidas. Use Authorization Code com PKCE para clientes interativos; não salve segredos ou tokens no repositório.
+Proteja o arquivo e não compartilhe credenciais. O acesso ao Docker também permite lê-las. Execute o perfil opcional:
+
+```powershell
+docker compose --env-file .\.env.identity --profile identity up -d keycloak
+```
+
+O Keycloak utiliza um PostgreSQL próprio, sem porta publicada, com volume persistente separado do banco bancário. Recriar os containers preserva o realm e os usuários; remover o volume apaga esses dados. Não use `docker compose down --volumes` no projeto compartilhado. O usuário administrativo inicial é criado apenas na primeira inicialização; alterar as variáveis depois não muda sua senha. Da mesma forma, alterar `KEYCLOAK_DB_PASSWORD` não altera a senha do PostgreSQL já inicializado. Preserve as credenciais e faça backup antes de intervenções. Configurações de um Keycloak anterior com armazenamento efêmero não são migradas automaticamente.
+
+No console `http://localhost:8080`, crie um realm `corebanking`, os três realm roles acima e um client para obter access tokens. Configure mappers no client scope para incluir no **access token**: a audiência `corebanking-api` e os realm roles na claim multivalorada `roles` (não no ID token). Atribua ao usuário ou service account os roles apropriados e confirme as claims emitidas. Use Authorization Code com PKCE para clientes interativos; não salve segredos ou tokens no repositório.
+
+Na instalação local preparada para esta demonstração, o realm já possui `operador-ficticio`, `administrador-ficticio` e o client público `corebanking-local`, com PKCE S256 e redirecionamento `http://127.0.0.1:8400/callback`. As senhas locais estão no arquivo `.env.identity`; o usuário administrativo do console é definido por `KEYCLOAK_ADMIN_USER`, enquanto `KEYCLOAK_OPERATOR_PASSWORD` e `KEYCLOAK_APP_ADMIN_PASSWORD` correspondem aos usuários fictícios. O redirecionamento pressupõe um cliente de autenticação ouvindo nessa porta, que não é fornecido pela aplicação. Em outra instalação, configure esses recursos no console antes de usá-los.
 
 No terminal da API, além das conexões já documentadas, selecione OIDC explicitamente:
 
@@ -186,13 +196,15 @@ $env:Authentication__Audience = 'corebanking-api'
 dotnet run --project .\src\CoreBanking.Api
 ```
 
-Envie `Authorization: Bearer <access-token>` nas rotas protegidas. HTTP para discovery só é aceito em `Development` e para loopback; nos demais ambientes a autoridade deve ser HTTPS. O Keycloak `start-dev`, sua base efêmera e o modo sem autenticação servem apenas para testes locais. Reiniciar a API com outro modo requer alterar as variáveis e reiniciar o processo.
+Envie `Authorization: Bearer <access-token>` nas rotas protegidas. HTTP para discovery só é aceito em `Development` e para loopback; nos demais ambientes a autoridade deve ser HTTPS. O Keycloak `start-dev`, este banco local e o modo sem autenticação servem apenas para testes locais. Reiniciar a API com outro modo requer alterar as variáveis e reiniciar o processo.
 
 ### Acesso a clientes e contas
 
 Em OIDC, os vínculos identificam uma conta ou um cliente pelo par exato `iss` e `sub` do access token validado. Criar um cliente registra seu vínculo com o criador e a auditoria na mesma transação. Consultar o cliente ou abrir conta exige seu vínculo; cliente inexistente ou sem vínculo retorna `404`. A abertura cria o vínculo de conta para o operador na mesma transação da conta e do ledger. Os vínculos são independentes: acesso ao cliente não concede acesso às contas existentes, nem acesso à conta concede consulta ao cadastro do cliente. Respostas de conta ainda incluem o identificador do cliente.
 
 Clientes e contas preexistentes não recebem vínculos automáticos. A migration `20261201095000_AddCustomerAccess` deve ser aplicada antes de executar esta versão; foi aplicada ao banco local compartilhado em 01/12/2026 após backup restaurado e migration testada em cópia isolada. Em OIDC, clientes históricos sem vínculo ficam inacessíveis para consulta e abertura de conta até concessão administrativa explícita. Os vínculos de conta existentes não são alterados. Antes de migrar outras bases, faça backup e teste sua restauração, revise e aprove os vínculos históricos e coordene a substituição de todas as instâncias antigas, que ainda expõem clientes globalmente. Não infira identidades automaticamente. O plano e os riscos de reversão estão em [DEVELOPMENT_FLOW.md](./DEVELOPMENT_FLOW.md#isolamento-oidc-de-clientes).
+
+Na base local compartilhada, os quatro clientes históricos foram vinculados ao `operador-ficticio` do Keycloak local em 01/12/2026, após aprovação, backup e teste em cópia restaurada. As concessões foram auditadas e não criaram vínculos de conta. A API não foi colocada automaticamente em modo OIDC; a troca de modo continua exigindo corte coordenado. Preserve e restaure o banco do Keycloak junto com o bancário: recriar o realm ou o usuário pode mudar o emissor ou o `sub` e invalidar os vínculos existentes.
 
 Um administrador pode conceder ou revogar um vínculo, inclusive o próprio, sem vínculo prévio com o recurso:
 
@@ -252,6 +264,8 @@ git --version
 
 ### Executar localmente
 
+O RabbitMQ usa um hostname estável (`rabbitmq` em instalações novas), pois o nome do nó determina quais dados são lidos do volume. **Antes de atualizar um ambiente com volume RabbitMQ existente**, obtenha o hostname do container anterior com `docker inspect --format '{{.Config.Hostname}}' corebanking-rabbitmq-1` e registre `RABBITMQ_HOSTNAME=<hostname-anterior>` em `.env`. Se usar `--env-file`, inclua o mesmo valor no arquivo indicado. Não recrie o broker sem confirmar o nome anterior; se o container antigo não estiver disponível, inspecione o volume e faça backup antes de prosseguir. Um nome diferente pode fazer filas existentes parecerem ausentes; não remova o volume nem declare novas filas como solução.
+
 Com o Docker Engine ativo, execute na raiz do repositório. Os comandos abaixo usam PowerShell:
 
 ```powershell
@@ -269,7 +283,7 @@ $env:Pix__SimulatorUrl = "http://localhost:5272"
 dotnet run --project .\src\CoreBanking.Api
 ```
 
-O Compose publica as portas apenas em `localhost`. Para uso local, o PostgreSQL e o RabbitMQ usam por padrão o usuário `corebanking` e a senha `corebanking_local`; são credenciais exclusivas de desenvolvimento e não devem ser reutilizadas em outros ambientes. O painel local do RabbitMQ fica em `http://localhost:15672`.
+O Compose publica as portas apenas em `localhost`. Para uso local, o PostgreSQL e o RabbitMQ usam por padrão o usuário `corebanking` e a senha `corebanking_local`; são credenciais exclusivas de desenvolvimento e não devem ser reutilizadas em outros ambientes. O painel local do RabbitMQ fica em `http://localhost:15672`. O healthcheck do RabbitMQ permite até 20 segundos para o comando de diagnóstico, que pode demorar em máquinas sob pressão de recursos; isso não substitui a verificação de alarmes, filas e consumidores.
 
 Execute `dotnet test` em outro terminal: os testes de integração exigem Docker ativo e criam um PostgreSQL isolado e temporário. As migrations não são aplicadas automaticamente ao iniciar a API; execute o comando acima após atualizá-las. Para utilizar a API em um novo terminal, defina novamente `ConnectionStrings__Banking` antes de executar `dotnet run`.
 
@@ -398,10 +412,6 @@ A API persiste o `traceparent` W3C gravado na operação Pix ou na Outbox; o wor
 Os instrumentos HTTP podem incluir caminhos, nomes de parâmetros, endereços e metadados. Não envie dados reais, credenciais ou segredos em URLs; a redação padrão de valores de query não protege nomes de parâmetros ou caminhos. Não configure captura de cabeçalhos ou corpos sensíveis. Proteja também as mensagens e o banco, que agora contêm identificadores de trace.
 
 Cada processo usa fila de exportação de até 256 spans e lotes de até 64; spans podem ser descartados por fila cheia, interrupção ou falha do coletor, sem afetar a transação. Ausência de trace não comprova ausência de operação: confira o processo, a conectividade, os logs do Jaeger e os diagnósticos internos do OpenTelemetry. O SDK pode não registrar falhas do exportador nos logs normais da aplicação. O serializador OTLP desta versão solicita um buffer de 750.000 bytes, arredondado pelo pool para aproximadamente 1 MiB no LOH por exportador ativo; isso não foi medido neste cenário e não representa limite total de memória. Meça antes de usar sob carga.
-
-Na máquina Windows usada no desenvolvimento, o Code Integrity bloqueou `OpenTelemetry.Instrumentation.Http.dll` versão `1.21.0.1601` e `CoreBanking.Application.dll` recém-compilada, ambas sem assinatura Authenticode, ao iniciar o worker com tracing e ao executar testes/ferramentas EF. Os eventos 3033 e 3077 aparecem em `Microsoft-Windows-CodeIntegrity/Operational`; um dos eventos registra a policy ID `0283ac0f-fff1-49ae-ada1-8a933130cad6`. O build passa, mas não foi possível validar execução, testes ou ferramentas EF localmente no Windows. Os testes e a migration foram validados em Linux.
-
-O shell de desenvolvimento não está elevado, então não foi possível fazer uma avaliação administrativa da política. Encaminhe ao administrador responsável pelo dispositivo/Code Integrity os eventos 3033/3077 e a policy ID; peça a confirmação da política aplicada, a validação da origem e dos hashes das DLLs e a orientação sobre o fluxo aprovado de assinatura de código ou aprovação de publisher. Não desative, enfraqueça ou contorne a política nem crie exceções locais. Depois da decisão administrativa, repita o teste `TracesConnectApiWorkerRabbitAndSimulator`, os testes de integração e as ferramentas EF no Windows e confirme os spans no Jaeger. Até então, considere Linux/CI como ambiente validado para essas operações.
 
 ### Métricas operacionais
 
