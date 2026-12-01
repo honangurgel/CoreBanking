@@ -112,6 +112,7 @@ public sealed class MetricsConfigurationTests
         using var provider = services.BuildServiceProvider();
         provider.GetRequiredService<MeterProvider>();
         WorkerMetrics.RecordBacklog("pix", 4, 321);
+        WorkerMetrics.RecordOpenDebitAuthorizations(2, 86401, 200);
         WorkerMetrics.RecordRabbitReady("transfer", 2);
         WorkerMetrics.RecordLedgerReconciliation(5, 1, 100, 200);
         WorkerMetrics.RecordTransfer("retry");
@@ -123,6 +124,8 @@ public sealed class MetricsConfigurationTests
         var names = new[]
         {
             "corebanking_backlog_count", "corebanking_backlog_oldest_age_seconds",
+            "corebanking_debit_authorization_open_count", "corebanking_debit_authorization_open_oldest_age_seconds",
+            "corebanking_debit_authorization_open_sampled_seconds",
             "corebanking_rabbitmq_queue_ready", "corebanking_ledger_reconciliation_mismatches",
             "corebanking_ledger_reconciliation_completed_seconds", "corebanking_transfer_messages_total",
             "corebanking_pix_processed_total", "corebanking_pix_simulator_duration_seconds_bucket",

@@ -4,11 +4,14 @@ using CoreBanking.Application;
 using CoreBanking.Application.Cards;
 using CoreBanking.Infrastructure;
 using CoreBanking.Infrastructure.Cards;
+using CoreBanking.Worker;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Testcontainers.PostgreSql;
 
@@ -251,6 +254,66 @@ public sealed class DebitCardTests : IAsyncLifetime
         Assert.NotEqual(item.Id, nextPage.Items[0].Id);
         Assert.DoesNotContain(nextPage.Items, authorization => authorization.Id == settled.Id || authorization.Id == other.Id);
         await using var db = CreateContext();
+        await LoadTestHelpers.AssertLedgerAsync(db);
+    }
+
+    [Fact]
+    public async Task ReservationMetrics_CountOnlyOpenReservations_AndResetWhenEmpty()
+    {
+        using var api = CreateApi();
+        using var client = api.CreateClient();
+        var account = await LoadTestHelpers.CreateAccountAsync(client);
+        await DepositAsync(client, account, 1000);
+        using var issued = await PostAsync(client, "/api/v1/debit-cards", "issue", new { accountId = account });
+        var card = (await issued.Content.ReadFromJsonAsync<DebitCardResult>())!;
+        using var openResponse = await PostAsync(client, $"/api/v1/debit-cards/{card.Id}/authorizations", "open", new { amountMinor = 100 });
+        using var closedResponse = await PostAsync(client, $"/api/v1/debit-cards/{card.Id}/authorizations", "closed", new { amountMinor = 100 });
+        openResponse.EnsureSuccessStatusCode();
+        closedResponse.EnsureSuccessStatusCode();
+        var open = (await openResponse.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!;
+        var closed = (await closedResponse.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!;
+        using var settled = await client.PostAsync($"/api/v1/debit-authorizations/{closed.Id}/settle", null);
+        settled.EnsureSuccessStatusCode();
+        await using var db = CreateContext();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE "DebitAuthorizations" SET "CreatedAt" = clock_timestamp() - interval '25 hours' WHERE "Id" = {open.Id}
+            """);
+
+        await using var services = new ServiceCollection()
+            .AddDbContext<BankingDbContext>(options => options.UseNpgsql(postgres.GetConnectionString()))
+            .BuildServiceProvider();
+        async Task<(long Count, double Age, long Sampled)> SampleAsync()
+        {
+            using var metrics = new WorkerMetricRecorder();
+            using var monitor = new DebitAuthorizationMonitor(services.GetRequiredService<IServiceScopeFactory>(),
+                NullLogger<DebitAuthorizationMonitor>.Instance);
+            await monitor.StartAsync(CancellationToken.None);
+            try
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                while (!metrics.Counts.Any(item => item.Name == "corebanking.debit.authorization.open.sampled")
+                    && DateTime.UtcNow < deadline)
+                {
+                    if (monitor.ExecuteTask is { IsFaulted: true }) await monitor.ExecuteTask;
+                    await Task.Delay(50);
+                }
+                return (
+                    Assert.Single(metrics.Counts, item => item.Name == "corebanking.debit.authorization.open.count").Value,
+                    Assert.Single(metrics.Durations, item => item.Name == "corebanking.debit.authorization.open.oldest.age").Value,
+                    Assert.Single(metrics.Counts, item => item.Name == "corebanking.debit.authorization.open.sampled").Value);
+            }
+            finally { await monitor.StopAsync(CancellationToken.None); }
+        }
+
+        var first = await SampleAsync();
+        Assert.Equal(1, first.Count);
+        Assert.InRange(first.Age, 25 * 3600, 25 * 3600 + 60);
+        Assert.InRange(first.Sampled, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 30, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1);
+        using var cancelled = await client.PostAsync($"/api/v1/debit-authorizations/{open.Id}/cancel", null);
+        cancelled.EnsureSuccessStatusCode();
+        var empty = await SampleAsync();
+        Assert.Equal(0, empty.Count);
+        Assert.Equal(0, empty.Age);
         await LoadTestHelpers.AssertLedgerAsync(db);
     }
 

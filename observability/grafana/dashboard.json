@@ -69,6 +69,22 @@
       "gridPos": { "x": 12, "y": 24, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "corebanking-prometheus" },
       "targets": [{ "expr": "histogram_quantile(0.95, sum by (le) (rate(corebanking_rabbitmq_delivery_age_seconds_bucket[5m])))", "refId": "A" }]
+    },
+    {
+      "id": 9,
+      "title": "Reservas de cartão abertas",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 32, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "corebanking-prometheus" },
+      "targets": [{ "expr": "max(corebanking_debit_authorization_open_count)", "refId": "A" }]
+    },
+    {
+      "id": 10,
+      "title": "Idade da reserva de cartão mais antiga (s)",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 32, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "corebanking-prometheus" },
+      "targets": [{ "expr": "max(corebanking_debit_authorization_open_oldest_age_seconds)", "refId": "A" }]
     }
   ]
 }
