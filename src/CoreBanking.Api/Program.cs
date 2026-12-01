@@ -399,6 +399,24 @@ operators.MapGet("/debit-cards/{id:guid}", async (Guid id, HttpContext context, 
     return Results.Ok(card);
 });
 
+operators.MapGet("/debit-authorizations/pending", async (
+    Guid? accountId, int? pageSize, DateTimeOffset? beforeCreatedAt, Guid? beforeId,
+    HttpContext context, IAccountAccess access, IDebitCardService cards, CancellationToken cancellationToken) =>
+{
+    var size = pageSize ?? 50;
+    if (accountId is null || accountId == Guid.Empty)
+        return Results.ValidationProblem(new Dictionary<string, string[]> { ["accountId"] = ["Informe uma conta."] });
+    if (size is < 1 or > 100)
+        return Results.ValidationProblem(new Dictionary<string, string[]> { ["pageSize"] = ["Informe um tamanho entre 1 e 100."] });
+    if (beforeCreatedAt.HasValue != beforeId.HasValue || beforeId == Guid.Empty)
+        return Results.ValidationProblem(new Dictionary<string, string[]> { ["cursor"] = ["Informe beforeCreatedAt e beforeId juntos, com identificador não vazio."] });
+    if (!await CanAccessAsync(context, access, accountId.Value, cancellationToken)) return Results.NotFound();
+    var cursor = beforeCreatedAt is { } time && beforeId is { } id
+        ? new DebitAuthorizationCursor(time, id) : null;
+    var page = await cards.FindPendingAsync(accountId.Value, size, cursor, cancellationToken);
+    return page is null ? Results.NotFound() : Results.Ok(page);
+});
+
 finance.MapPost("/debit-cards/{id:guid}/authorizations", async (Guid id, DebitAuthorizationRequest request,
     HttpRequest httpRequest, IAccountAccess access, IDebitCardService cards, CancellationToken cancellationToken) =>
 {

@@ -192,6 +192,68 @@ public sealed class DebitCardTests : IAsyncLifetime
         await LoadTestHelpers.AssertLedgerAsync(verify);
     }
 
+    [Fact]
+    public async Task PendingAuthorizations_AreAccountScopedAndPaginated()
+    {
+        using var api = CreateApi();
+        using var client = api.CreateClient();
+        var account = await LoadTestHelpers.CreateAccountAsync(client);
+        var otherAccount = await LoadTestHelpers.CreateAccountAsync(client);
+        await DepositAsync(client, account, 1000);
+        await DepositAsync(client, otherAccount, 1000);
+        using var issued = await PostAsync(client, "/api/v1/debit-cards", "issue", new { accountId = account });
+        using var otherIssued = await PostAsync(client, "/api/v1/debit-cards", "issue-other", new { accountId = otherAccount });
+        var card = (await issued.Content.ReadFromJsonAsync<DebitCardResult>())!;
+        var otherCard = (await otherIssued.Content.ReadFromJsonAsync<DebitCardResult>())!;
+
+        async Task<DebitAuthorizationResult> AuthorizeAsync(Guid cardId, string key)
+        {
+            using var response = await PostAsync(client, $"/api/v1/debit-cards/{cardId}/authorizations", key,
+                new { amountMinor = 100 });
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!;
+        }
+
+        var first = await AuthorizeAsync(card.Id, "first");
+        var second = await AuthorizeAsync(card.Id, "second");
+        var settled = await AuthorizeAsync(card.Id, "settled");
+        var other = await AuthorizeAsync(otherCard.Id, "other");
+        using var settledResponse = await client.PostAsync($"/api/v1/debit-authorizations/{settled.Id}/settle", null);
+        settledResponse.EnsureSuccessStatusCode();
+
+        using var missingAccount = await client.GetAsync("/api/v1/debit-authorizations/pending");
+        Assert.Equal(HttpStatusCode.BadRequest, missingAccount.StatusCode);
+        using var invalidPageSize = await client.GetAsync($"/api/v1/debit-authorizations/pending?accountId={account}&pageSize=101");
+        Assert.Equal(HttpStatusCode.BadRequest, invalidPageSize.StatusCode);
+        using var incompleteCursor = await client.GetAsync($"/api/v1/debit-authorizations/pending?accountId={account}&beforeId={first.Id}");
+        Assert.Equal(HttpStatusCode.BadRequest, incompleteCursor.StatusCode);
+        using var notFound = await client.GetAsync($"/api/v1/debit-authorizations/pending?accountId={Guid.NewGuid()}");
+        Assert.Equal(HttpStatusCode.NotFound, notFound.StatusCode);
+
+        var path = $"/api/v1/debit-authorizations/pending?accountId={account}&pageSize=1";
+        using var response = await client.GetAsync(path);
+        response.EnsureSuccessStatusCode();
+        var page = (await response.Content.ReadFromJsonAsync<DebitAuthorizationPage>())!;
+        var item = Assert.Single(page.Items);
+        Assert.Equal("Authorized", item.Status);
+        Assert.NotNull(page.NextCursor);
+        Assert.Contains(item.Id, new[] { first.Id, second.Id });
+        Assert.DoesNotContain(page.Items, authorization => authorization.Id == settled.Id || authorization.Id == other.Id);
+
+        var cursor = page.NextCursor!;
+        var cursorPath = $"/api/v1/debit-authorizations/pending?accountId={account}&pageSize=1" +
+            $"&beforeCreatedAt={Uri.EscapeDataString(cursor.CreatedAt.ToString("O"))}&beforeId={cursor.Id}";
+        using var nextResponse = await client.GetAsync(cursorPath);
+        nextResponse.EnsureSuccessStatusCode();
+        var nextPage = (await nextResponse.Content.ReadFromJsonAsync<DebitAuthorizationPage>())!;
+        Assert.Null(nextPage.NextCursor);
+        Assert.Single(nextPage.Items);
+        Assert.NotEqual(item.Id, nextPage.Items[0].Id);
+        Assert.DoesNotContain(nextPage.Items, authorization => authorization.Id == settled.Id || authorization.Id == other.Id);
+        await using var db = CreateContext();
+        await LoadTestHelpers.AssertLedgerAsync(db);
+    }
+
     private BankingDbContext CreateContext() => new(new DbContextOptionsBuilder<BankingDbContext>()
         .UseNpgsql(postgres.GetConnectionString()).Options);
     private WebApplicationFactory<Program> CreateApi() => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>

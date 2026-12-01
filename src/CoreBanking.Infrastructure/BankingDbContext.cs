@@ -96,6 +96,15 @@ public sealed class BankingDbContext(DbContextOptions<BankingDbContext> options)
         {
             entity.HasKey(authorization => authorization.Id);
             entity.HasIndex(authorization => new { authorization.AccountId, authorization.IdempotencyKey }).IsUnique();
+            entity.HasIndex(authorization => new
+                {
+                    authorization.AccountId,
+                    authorization.Status,
+                    authorization.CreatedAt,
+                    authorization.Id
+                })
+                .HasDatabaseName("IX_DebitAuthorizations_Account_Status_CreatedAt_Id")
+                .HasFilter("\"Status\" = 'Authorized'");
             entity.Property(authorization => authorization.IdempotencyKey).HasMaxLength(128).IsRequired();
             entity.Property(authorization => authorization.Status).HasMaxLength(32).IsRequired();
             entity.HasOne<DebitCardRecord>().WithMany()
