@@ -92,6 +92,7 @@ public sealed class AccountAccessTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, (await alice.GetAsync($"/api/v1/accounts/{a}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync($"/api/v1/accounts/{b}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync($"/api/v1/accounts/{b}/statement")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync($"/api/v1/debit-authorizations/pending?accountId={b}")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, await GrantAsync(bob, b, "alice", "grant"));
         using var deposit = await PostAsync(alice, "/api/v1/deposits", "access-deposit", new { accountId = a, amountMinor = 100 });
         Assert.Equal(HttpStatusCode.Created, deposit.StatusCode);
@@ -135,6 +136,7 @@ public sealed class AccountAccessTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Created, authorization.StatusCode);
         var authorizationId = (await authorization.Content.ReadFromJsonAsync<IdResponse>())!.Id;
         Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync($"/api/v1/debit-authorizations/{authorizationId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync($"/api/v1/debit-authorizations/pending?accountId={b}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await alice.PostAsync($"/api/v1/debit-authorizations/{authorizationId}/cancel", null)).StatusCode);
 
         Assert.Equal(HttpStatusCode.NoContent, await GrantAsync(admin, b, "alice", "grant"));
@@ -146,6 +148,8 @@ public sealed class AccountAccessTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await bob.GetAsync($"/api/v1/transfers/{transferId}")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await alice.GetAsync($"/api/v1/pix/operations/{pixId}/receipt")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await alice.GetAsync($"/api/v1/debit-authorizations/{authorizationId}")).StatusCode);
+        using var pending = await alice.GetAsync($"/api/v1/debit-authorizations/pending?accountId={b}");
+        Assert.Equal(HttpStatusCode.OK, pending.StatusCode);
 
         Assert.Equal(HttpStatusCode.NoContent, await GrantAsync(admin, b, "alice", "revoke"));
         Assert.Equal(HttpStatusCode.NoContent, await GrantAsync(admin, b, "alice", "revoke"));

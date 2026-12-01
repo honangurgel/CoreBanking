@@ -131,7 +131,7 @@ Como a entrega é pelo menos uma vez, uma interrupção entre a publicação e a
 
 ## Escala e metas de carga
 
-O cenário de referência para o **simulador de integração** é de até **10.000 requisições por minuto** (aproximadamente 167 por segundo em média). Isso é uma meta de projeto e de teste, não uma capacidade já medida ou garantida. O plano de carga deverá incluir picos acima da média, atrasos do simulador, falhas, mensagens duplicadas, concorrência por conta e recuperação após indisponibilidade.
+O cenário de referência para o **simulador de integração** é de até **10.000 requisições por minuto** (aproximadamente 167 por segundo em média). Isso é uma meta de projeto e de teste, não uma capacidade já medida ou garantida. **A medição ampliada dessa meta está adiada até o projeto estar mais maduro, conforme decisão do usuário.** Os cenários já existentes são limitados e não devem ser extrapolados para representar essa capacidade.
 
 O sistema deverá observar, no mínimo:
 
@@ -161,7 +161,7 @@ A API aceita access tokens JWT assinados com RS256 por um provedor OIDC, validan
 
 | Perfil | Permissões |
 | --- | --- |
-| `operador` | Cadastro de clientes, contas e chaves Pix; todas as consultas |
+| `operador` | Cadastro de clientes, contas e chaves Pix; consultas de operações e reservas da própria conta autorizada |
 | `financeiro` | Criação de depósitos, transferências e operações Pix; emissão e movimentação de cartões de débito fictícios |
 | `administrador` | Reprocessamento de operações Pix e gestão de vínculos de contas |
 
@@ -204,7 +204,7 @@ Content-Type: application/json
 
 Use o emissor e subject exatos emitidos pelo provedor configurado. Concessões e revogações repetidas respondem `204` sem criar novo evento; conta inexistente responde `404`. Alterações efetivas são auditadas com executor e alvo na mesma transação; falha de auditoria reverte a alteração. `AccountAccessAudit` não permite alteração ou exclusão comuns; como a auditoria operacional, exige retenção e proteção administrativas e não impede adulteração por administrador do banco.
 
-Consultas de conta, extrato, depósitos, Pix e cartões, criações de depósito, chave ou operação Pix, reprocessamentos Pix e operações de cartão exigem vínculo com a conta. Transferências, inclusive consultas e replays, exigem vínculo com origem **e** destino. Sem vínculo, a API responde `404`. Perfis continuam independentes, de modo que administrar vínculos não concede outros perfis.
+Consultas de conta, extrato, depósitos, Pix, cartões e reservas pendentes, criações de depósito, chave ou operação Pix, reprocessamentos Pix e operações de cartão exigem vínculo com a conta. Transferências, inclusive consultas e replays, exigem vínculo com origem **e** destino. Sem vínculo, a API responde `404`. Perfis continuam independentes, de modo que administrar vínculos não concede outros perfis.
 
 Uma requisição autorizada mantém um bloqueio compartilhado no vínculo até o fim da requisição; a revogação aguarda requisições que já adquiriram esse bloqueio. Quando ela é confirmada, novas verificações não aceitam o vínculo removido. Processamento assíncrono já aceito continua independentemente de revogação. A verificação usa uma segunda conexão PostgreSQL, em pool separado, durante a requisição; dimensione conexões e monitore contenção e timeouts. O bloqueio protege os endpoints da API, não acessos diretos ao banco ou chamadas internas aos serviços.
 
@@ -269,7 +269,7 @@ O Compose publica as portas apenas em `localhost`. Para uso local, o PostgreSQL 
 
 Execute `dotnet test` em outro terminal: os testes de integração exigem Docker ativo e criam um PostgreSQL isolado e temporário. As migrations não são aplicadas automaticamente ao iniciar a API; execute o comando acima após atualizá-las. Para utilizar a API em um novo terminal, defina novamente `ConnectionStrings__Banking` antes de executar `dotnet run`.
 
-O GitHub Actions também executa restore, build e testes em pushes e pull requests, usando um runner Linux com Docker. Isso permite validar o código no CI sem alterar a política de segurança do Windows, mas não garante que os executáveis serão aceitos localmente.
+O GitHub Actions executa restore, build, testes e validação das regras Prometheus em pushes e pull requests, usando um runner Linux com Docker. O workflow usa `actions/checkout@v7` e `actions/setup-dotnet@v6`, que já executam sobre Node.js 24 e eliminam o aviso de depreciação do Node.js 20. Isso permite validar o código no CI sem alterar a política de segurança do Windows, mas não garante que os executáveis serão aceitos localmente.
 
 ### Imagens no GitHub Container Registry
 
@@ -283,19 +283,25 @@ As imagens não criam nem migram o banco e não incluem RabbitMQ, PostgreSQL, OI
 
 O arquivo `compose.local.yaml` cria banco e broker próprios, com volumes distintos do Compose principal. API, worker e simulador compartilham o namespace de rede do simulador; a API e o simulador escutam somente em loopback **dentro** desse namespace, sem portas HTTP publicadas no host. O PostgreSQL é publicado em uma porta local aleatória apenas para executar migrations. Esse modo sem autenticação é exclusivamente para demonstração com dados fictícios; administradores Docker e outros processos com acesso ao namespace podem acessar os serviços. Não é implantação pública nem configuração de produção.
 
-Em um terminal PowerShell dedicado, confira que o histórico das migrations até `20261127011543_PersistTraceContext` corresponde ao commit das imagens e não foi alterado. O exemplo usa o conjunto validado no commit `1501d2d4410e5a981d83c1d501f3f258e570f97d` e limita explicitamente a migration a essa versão; não aplique migrations posteriores a essas imagens sem verificar compatibilidade. Gere a senha apenas ao criar volumes novos; ao reutilizá-los, defina a mesma senha alfanumérica usada inicialmente, em vez de gerar outra:
+Em um terminal PowerShell dedicado, confira que o histórico das migrations corresponde às imagens. Este exemplo foi validado com as imagens públicas do merge `60e50f9fabe206320f4d777465e2671ca8fadf63` e limita a migration ao esquema de cartão `20261127141339_AddDebitCard`. Migrations mais recentes precisam ser aplicadas somente após atualizar a tag das imagens e confirmar compatibilidade. Gere a senha apenas ao criar volumes novos; ao reutilizá-los, defina a mesma senha alfanumérica usada inicialmente, em vez de gerar outra:
 
 ```powershell
-$env:COREBANKING_IMAGE_SHA = '1501d2d4410e5a981d83c1d501f3f258e570f97d'
+$env:COREBANKING_IMAGE_SHA = '60e50f9fabe206320f4d777465e2671ca8fadf63'
 # Somente para volumes novos; preserve a senha fora do repositório.
 $env:COREBANKING_DEMO_PASSWORD = [guid]::NewGuid().ToString('N')
 docker compose -p corebanking-demo -f .\compose.local.yaml up -d --wait postgres rabbitmq simulator
 if ($LASTEXITCODE -ne 0) { throw 'Falha ao iniciar as dependências.' }
-$binding = docker compose -p corebanking-demo -f .\compose.local.yaml port postgres 5432
-if ($LASTEXITCODE -ne 0 -or -not $binding) { throw 'Porta do PostgreSQL não encontrada.' }
-$port = ($binding -split ':')[-1]
-$env:ConnectionStrings__Banking = "Host=127.0.0.1;Port=$port;Database=corebanking_demo;Username=corebanking_demo;Password=$env:COREBANKING_DEMO_PASSWORD"
-dotnet ef database update 20261127011543_PersistTraceContext --project .\src\CoreBanking.Infrastructure --startup-project .\src\CoreBanking.Infrastructure
+$repository = (Get-Location).Path
+$migrationCommand = @'
+set -eu
+mkdir -p /tmp/corebanking-source
+tar -C /source --exclude=bin --exclude=obj -cf - src .config CoreBanking.sln global.json | tar -C /tmp/corebanking-source -xf -
+cd /tmp/corebanking-source
+dotnet tool restore
+dotnet restore src/CoreBanking.Infrastructure/CoreBanking.Infrastructure.csproj
+dotnet ef database update 20261127141339_AddDebitCard --project src/CoreBanking.Infrastructure --startup-project src/CoreBanking.Infrastructure
+'@
+docker run --rm --network corebanking-demo_default --mount "type=bind,source=$repository,target=/source,readonly" --env "ConnectionStrings__Banking=Host=postgres;Database=corebanking_demo;Username=corebanking_demo;Password=$env:COREBANKING_DEMO_PASSWORD" mcr.microsoft.com/dotnet/sdk:10.0 sh -c $migrationCommand
 if ($LASTEXITCODE -ne 0) { throw 'Falha ao aplicar migrations no banco da demonstração.' }
 docker compose -p corebanking-demo -f .\compose.local.yaml up -d api worker
 if ($LASTEXITCODE -ne 0) { throw 'Falha ao iniciar API e worker.' }
@@ -389,9 +395,9 @@ Os instrumentos HTTP podem incluir caminhos, nomes de parâmetros, endereços e 
 
 Cada processo usa fila de exportação de até 256 spans e lotes de até 64; spans podem ser descartados por fila cheia, interrupção ou falha do coletor, sem afetar a transação. Ausência de trace não comprova ausência de operação: confira o processo, a conectividade, os logs do Jaeger e os diagnósticos internos do OpenTelemetry. O SDK pode não registrar falhas do exportador nos logs normais da aplicação. O serializador OTLP desta versão solicita um buffer de 750.000 bytes, arredondado pelo pool para aproximadamente 1 MiB no LOH por exportador ativo; isso não foi medido neste cenário e não representa limite total de memória. Meça antes de usar sob carga.
 
-Na máquina Windows usada no desenvolvimento, o Code Integrity bloqueou `OpenTelemetry.Instrumentation.Http.dll` versão `1.21.0.1601`, sem assinatura Authenticode, por não atender ao nível de assinatura exigido pela política Enterprise. Os eventos 3033 e 3077 aparecem em `Microsoft-Windows-CodeIntegrity/Operational`; o worker não inicia com tracing habilitado nessas condições. A validação ponta a ponta passou no CI Linux, mas não confirma a execução local no Windows. Um administrador deve avaliar a origem e a política aplicável e uma solução autorizada; não desative nem contorne as proteções. Após a resolução, repita o teste `TracesConnectApiWorkerRabbitAndSimulator` no Windows e confirme os spans no Jaeger.
+Na máquina Windows usada no desenvolvimento, o Code Integrity bloqueou `OpenTelemetry.Instrumentation.Http.dll` versão `1.21.0.1601` e `CoreBanking.Application.dll` recém-compilada, ambas sem assinatura Authenticode, ao iniciar o worker com tracing e ao executar testes/ferramentas EF. Os eventos 3033 e 3077 aparecem em `Microsoft-Windows-CodeIntegrity/Operational`; um dos eventos registra a policy ID `0283ac0f-fff1-49ae-ada1-8a933130cad6`. O build passa, mas não foi possível validar execução, testes ou ferramentas EF localmente no Windows. Os testes e a migration foram validados em Linux.
 
-A mesma política também bloqueou o carregamento de `CoreBanking.Application.dll` recém-compilada no Windows ao gerar a migration do cartão e executar testes; o build em si passou. Isso impede afirmar que a versão atual roda ou passa nos testes locais do Windows. A migration foi gerada em ambiente Linux isolado; a avaliação administrativa e a repetição dos testes no Windows continuam necessárias.
+O shell de desenvolvimento não está elevado, então não foi possível fazer uma avaliação administrativa da política. Encaminhe ao administrador responsável pelo dispositivo/Code Integrity os eventos 3033/3077 e a policy ID; peça a confirmação da política aplicada, a validação da origem e dos hashes das DLLs e a orientação sobre o fluxo aprovado de assinatura de código ou aprovação de publisher. Não desative, enfraqueça ou contorne a política nem crie exceções locais. Depois da decisão administrativa, repita o teste `TracesConnectApiWorkerRabbitAndSimulator`, os testes de integração e as ferramentas EF no Windows e confirme os spans no Jaeger. Até então, considere Linux/CI como ambiente validado para essas operações.
 
 ### Métricas operacionais
 
@@ -561,6 +567,7 @@ A duração efetiva superou a mínima no segundo cenário porque o teste aguardo
 | `GET` | `/api/v1/debit-cards/{id}` | Consultar cartão fictício |
 | `POST` | `/api/v1/debit-cards/{id}/authorizations` | Reservar valor em centavos (`amountMinor`) |
 | `GET` | `/api/v1/debit-authorizations/{id}` | Consultar autorização e lançamentos |
+| `GET` | `/api/v1/debit-authorizations/pending?accountId={id}` | Listar reservas abertas da conta, com cursor opcional |
 | `POST` | `/api/v1/debit-authorizations/{id}/settle` | Liquidar integralmente uma reserva |
 | `POST` | `/api/v1/debit-authorizations/{id}/cancel` | Cancelar uma reserva e liberar o saldo |
 
@@ -574,7 +581,9 @@ Emissão e autorização exigem `Idempotency-Key` de 1 a 128 caracteres, sem esp
 
 Uma autorização aprovada fica `Authorized` e transfere o valor disponível para uma conta contábil interna de reserva. `settle` movimenta toda a reserva para compensação fictícia e `cancel` devolve todo o valor à conta; ambos não aceitam corpo. Repetir a mesma finalização retorna o estado existente, sem novos lançamentos; a ação oposta ou a finalização de saldo insuficiente retorna `409`. Em concorrência, somente uma finalização é aplicada. Cada mudança efetiva e seu evento de auditoria são transacionais.
 
-**As reservas não expiram automaticamente:** permanecem bloqueadas até liquidação integral ou cancelamento manual. Guarde o ID retornado para consultar e finalizar; não há listagem operacional de reservas pendentes nesta versão. Há lançamentos de reserva e liberação no extrato. A migration `AddDebitCard` deve ser aplicada antes de usar os endpoints; ela não foi aplicada automaticamente ao banco local existente.
+**As reservas não expiram automaticamente:** permanecem bloqueadas até liquidação integral ou cancelamento manual. `GET /api/v1/debit-authorizations/pending?accountId={id}` lista somente autorizações `Authorized` daquela conta. A rota exige perfil `operador` e vínculo com a conta quando OIDC está ativo; conta inexistente ou sem vínculo retorna `404`. O tamanho padrão é 50, máximo 100; use `nextCursor.createdAt` e `nextCursor.id` como `beforeCreatedAt` e `beforeId` para paginar. A consulta não retorna uma contagem total nem inclui autorizações liquidadas, canceladas ou sem saldo. Há lançamentos de reserva e liberação no extrato. Para essa consulta, a migration `AddPendingDebitAuthorizationIndex` cria um índice parcial somente para autorizações abertas.
+
+A migration `AddDebitCard` foi aplicada ao banco local em 27/11/2026 e `AddPendingDebitAuthorizationIndex` em 01/12/2026, ambas após backup validado. As migrations não são aplicadas automaticamente ao iniciar a API.
 
 ### Extrato contábil
 

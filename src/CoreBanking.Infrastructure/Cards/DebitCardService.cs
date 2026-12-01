@@ -92,6 +92,37 @@ public sealed class DebitCardService(BankingDbContext db) : IDebitCardService
         return operation is null ? null : ToResult(operation);
     }
 
+    public async Task<DebitAuthorizationPage?> FindPendingAsync(Guid accountId, int pageSize,
+        DebitAuthorizationCursor? cursor, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(pageSize, 100);
+        if (cursor is { Id: var id } && id == Guid.Empty)
+            throw new ArgumentException("O identificador do cursor não pode ser vazio.", nameof(cursor));
+        if (!await db.Accounts.AsNoTracking().AnyAsync(item => item.Id == accountId, cancellationToken))
+            return null;
+
+        var beforeCreatedAt = cursor?.CreatedAt.ToUniversalTime();
+        var beforeId = cursor?.Id;
+        var items = await db.DebitAuthorizations.FromSqlInterpolated($"""
+            SELECT * FROM "DebitAuthorizations"
+            WHERE "AccountId" = {accountId} AND "Status" = 'Authorized'
+              AND (CAST({beforeCreatedAt} AS timestamptz) IS NULL
+                   OR ("CreatedAt", "Id") < (CAST({beforeCreatedAt} AS timestamptz), CAST({beforeId} AS uuid)))
+            ORDER BY "CreatedAt" DESC, "Id" DESC
+            LIMIT {pageSize + 1}
+            """).AsNoTracking().ToListAsync(cancellationToken);
+
+        DebitAuthorizationCursor? nextCursor = null;
+        if (items.Count > pageSize)
+        {
+            items.RemoveAt(pageSize);
+            var last = items[^1];
+            nextCursor = new DebitAuthorizationCursor(last.CreatedAt, last.Id);
+        }
+        return new DebitAuthorizationPage(items.Select(ToResult).ToArray(), nextCursor);
+    }
+
     public async Task<DebitAuthorizationResponse> FinalizeAsync(Guid id, bool settle, AuditActor actor, CancellationToken cancellationToken)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);

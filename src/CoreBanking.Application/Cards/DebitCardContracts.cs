@@ -9,6 +9,9 @@ public sealed record DebitCardResult(Guid Id, Guid AccountId, DateTimeOffset Cre
 public sealed record DebitAuthorizationResult(Guid Id, Guid CardId, Guid AccountId, long AmountMinor,
     string Status, DateTimeOffset CreatedAt, DateTimeOffset? FinalizedAt,
     Guid? ReservationEntryId, Guid? FinalizationEntryId);
+public sealed record DebitAuthorizationCursor(DateTimeOffset CreatedAt, Guid Id);
+public sealed record DebitAuthorizationPage(
+    IReadOnlyList<DebitAuthorizationResult> Items, DebitAuthorizationCursor? NextCursor);
 public enum DebitCardOutcome { Created, Authorized, InsufficientFunds, Settled, Cancelled, NotFound, Conflict }
 public sealed record DebitCardResponse(DebitCardOutcome Outcome, DebitCardResult? Card);
 public sealed record DebitAuthorizationResponse(DebitCardOutcome Outcome, DebitAuthorizationResult? Authorization);
@@ -20,5 +23,7 @@ public interface IDebitCardService
     Task<DebitAuthorizationResponse> AuthorizeAsync(Guid cardId, long amountMinor, string key, AuditActor actor,
         CancellationToken cancellationToken);
     Task<DebitAuthorizationResult?> FindAuthorizationAsync(Guid id, CancellationToken cancellationToken);
+    Task<DebitAuthorizationPage?> FindPendingAsync(Guid accountId, int pageSize, DebitAuthorizationCursor? cursor,
+        CancellationToken cancellationToken);
     Task<DebitAuthorizationResponse> FinalizeAsync(Guid id, bool settle, AuditActor actor, CancellationToken cancellationToken);
 }

@@ -102,6 +102,7 @@ public sealed class AuthorizationTests
             (HttpMethod.Get, $"/api/v1/pix/operations/{id}/receipt", "operador"),
             (HttpMethod.Get, $"/api/v1/debit-cards/{id}", "operador"),
             (HttpMethod.Get, $"/api/v1/debit-authorizations/{id}", "operador"),
+            (HttpMethod.Get, $"/api/v1/debit-authorizations/pending?accountId={id}", "operador"),
             (HttpMethod.Post, "/api/v1/transfers", "financeiro"),
             (HttpMethod.Post, "/api/v1/deposits", "financeiro"),
             (HttpMethod.Post, "/api/v1/pix/operations", "financeiro"),

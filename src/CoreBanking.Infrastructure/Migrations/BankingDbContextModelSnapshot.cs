@@ -130,6 +130,10 @@ namespace CoreBanking.Infrastructure.Migrations
                     b.HasIndex("AccountId", "IdempotencyKey")
                         .IsUnique();
 
+                    b.HasIndex("AccountId", "Status", "CreatedAt", "Id")
+                        .HasDatabaseName("IX_DebitAuthorizations_Account_Status_CreatedAt_Id")
+                        .HasFilter("\"Status\" = 'Authorized'");
+
                     b.HasIndex("CardId", "AccountId");
 
                     b.ToTable("DebitAuthorizations", null, t =>
