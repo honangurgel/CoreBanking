@@ -39,6 +39,7 @@ internal static class WorkerProgram
         builder.Services.AddHostedService<Worker>();
         builder.Services.AddHostedService<PixWorker>();
         builder.Services.AddHostedService<BacklogMonitor>();
+        builder.Services.AddHostedService<DebitAuthorizationMonitor>();
         builder.Services.AddHostedService<LedgerReconciliationMonitor>();
 
         var host = builder.Build();

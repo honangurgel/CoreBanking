@@ -132,6 +132,8 @@ Este documento define a sequência de implementação do CoreBanking. O objetivo
 
 **Concluída quando:** falhas simuladas são observáveis, nenhuma falha é convertida silenciosamente em sucesso e nenhuma credencial é necessária no repositório.
 
+**Reservas de cartão:** métricas globais de quantidade, idade e horário da última coleta, com alertas locais para reserva antiga e coleta desatualizada, e procedimento operacional descritos no README. Os limiares são provisórios, não geram notificações e não modificam automaticamente nenhuma reserva.
+
 #### Isolamento OIDC de clientes
 
 **Situação:** implementado nesta branch; migration aplicada ao banco local compartilhado, ainda sem concessões de cliente. O corte da aplicação exige implantação coordenada. Versões anteriores permitem que `operador` consulte qualquer cliente conhecido e abra uma conta para ele. Os vínculos de conta existentes restringem as operações associadas à conta, mas não substituem os novos vínculos de cliente.

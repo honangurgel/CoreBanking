@@ -415,6 +415,9 @@ O worker publica instrumentos .NET `System.Diagnostics.Metrics` no meter `CoreBa
 | `corebanking.transfer.messages` | Eventos por `outcome`: `published`, `acknowledged`, `retry`, `failed` ou `invalid`. |
 | `corebanking.backlog.count` | Quantidade de Pix pendentes ou mensagens Outbox não publicadas, por `queue`. |
 | `corebanking.backlog.oldest.age` | Idade em segundos do registro mais antigo dessas filas, ou zero se vazias. |
+| `corebanking.debit.authorization.open.count` | Quantidade global de autorizações de débito `Authorized`. |
+| `corebanking.debit.authorization.open.oldest.age` | Idade em segundos da reserva aberta mais antiga, ou zero quando não há reservas abertas. |
+| `corebanking.debit.authorization.open.sampled` | Instante da última coleta bem-sucedida, em segundos Unix no relógio do PostgreSQL. |
 | `corebanking.rabbitmq.queue.ready` | Mensagens prontas em cada fila de transferências, sem incluir entregas ainda não confirmadas. |
 | `corebanking.rabbitmq.delivery.age` | Histograma em segundos entre a publicação de cada cópia pela Outbox e cada entrega observada pelo worker. |
 | `corebanking.rabbitmq.delivery.age.unavailable` | Entregas sem timestamp válido para calcular o tempo, inclusive mensagens antigas. |
@@ -424,6 +427,8 @@ O worker publica instrumentos .NET `System.Diagnostics.Metrics` no meter `CoreBa
 | `corebanking.ledger.reconciliation.completed` | Conclusão do último ciclo completo, em segundos Unix no relógio do worker. |
 
 As contagens são eventos por processo, não totais financeiros: reinícios, replays e falhas entre transação e emissão podem gerar perda ou duplicidade. Os indicadores de backlog consultam o PostgreSQL a cada 30 segundos somente enquanto houver um coletor inscrito; as filas RabbitMQ são consultadas no mesmo intervalo enquanto o worker estiver conectado e houver coletor. Erros são registrados e não produzem uma amostra de sucesso. As amostras são globais ao banco ou broker, portanto **não devem ser somadas entre workers**. Incluem Pix pendentes aguardando retry, mas não medem operações em revisão nem disponibilidade do worker. Uma amostra antiga não é prova de saúde; monitore também o horário da coleta e a prontidão.
+
+As métricas de reservas consultam o PostgreSQL separadamente a cada 30 segundos quando há coletor inscrito. A contagem e a idade refletem a última coleta, não um snapshot contínuo; falhas são registradas e deixam a amostra anterior desatualizada. O custo de contar e procurar a reserva mais antiga cresce com os dados; avalie o plano e a contenção antes de usar em bases grandes. Os gauges são globais, sem identificadores, e não devem ser somados entre workers. O relógio do banco precisa estar sincronizado com o do Prometheus.
 
 O tempo de entrega RabbitMQ é observado somente quando uma mensagem é recebida, não é a idade atual da mensagem mais antiga nem detecta uma fila parada. O timestamp tem resolução de segundos e depende dos relógios; retries e reprocessamentos o preservam, por isso uma mesma mensagem pode gerar várias amostras que incluem os atrasos anteriores. Uma nova publicação após falha antes da confirmação na Outbox gera outra cópia com novo timestamp. Timestamp ausente, zero ou futuro incrementa o contador de indisponibilidade e gera aviso, sem registrar idade zero artificial.
 
@@ -455,7 +460,7 @@ O painel fica em `http://127.0.0.1:3000` e os alertas em `http://127.0.0.1:9090/
 
 O Prometheus recebe dados sem autenticação e o Grafana permite leitura anônima; ambos são publicados somente em loopback e destinam-se exclusivamente a dados fictícios em máquina confiável. Outros usuários locais ainda podem acessá-los. A senha administrativa não deve ser compartilhada, e não há isolamento contra administradores Docker. A rede é separada das demais, mas não bloqueia saída para a internet. Não publique essas portas nem use essa configuração em produção. A retenção configurada é de 24 horas ou 256 MB de blocos TSDB, o que ocorrer primeiro; WAL e outros arquivos podem ocupar espaço adicional. Os volumes persistem após `down`.
 
-Os alertas são demonstrações com limiares provisórios: backlog mais antigo acima de 5 minutos, falhas e retries de transferência, divergência contábil, reconciliação desatualizada e ausência de métricas de backlog. As regras ficam no Prometheus; **não há Alertmanager nem envio de notificações**. A ausência de métricas pode demorar vários minutos para ser detectada, não identifica individualmente workers indisponíveis e não prova que a coleta do banco esteja atualizada. As agregações podem ocultar um worker parado enquanto outro segue ativo. Os contadores podem não detectar eventos ocorridos antes da primeira amostra. Uma varredura contábil longa pode gerar alerta de atraso, e ausência da primeira varredura não é coberta pelo alerta de reconciliação desatualizada. Use uma instância de observabilidade por banco/ambiente e não some os gauges globais de workers. A idade observada em entregas RabbitMQ não indica mensagens paradas.
+Os alertas são demonstrações com limiares provisórios: backlog mais antigo acima de 5 minutos, falhas e retries de transferência, divergência contábil, reconciliação desatualizada e ausência de métricas de backlog. Reservas abertas há mais de 24 horas por 5 minutos geram alerta para investigação, **não expiram nem são finalizadas automaticamente**. Outro alerta detecta amostra de reservas com mais de 120 segundos ou ausente por 3 minutos. As regras ficam no Prometheus; **não há Alertmanager nem envio de notificações**. A ausência de métricas pode demorar vários minutos para ser detectada e não identifica individualmente workers indisponíveis. O uso de `max` pode ocultar um worker parado enquanto outro segue ativo; relógios incorretos, atrasos de exportação e dados antigos também afetam os alertas. Os contadores podem não detectar eventos ocorridos antes da primeira amostra. Uma varredura contábil longa pode gerar alerta de atraso, e ausência da primeira varredura não é coberta pelo alerta de reconciliação desatualizada. Use uma instância de observabilidade por banco/ambiente e não some os gauges globais de workers. A idade observada em entregas RabbitMQ não indica mensagens paradas.
 
 O endpoint de métricas aceita somente origem HTTP em IP loopback literal, sem credenciais, caminho ou parâmetros; exportação desativada é o padrão. O SDK usa o mesmo limite de buffer OTLP descrito para tracing, com custo adicional de memória; não há garantia de entrega das métricas se o Prometheus estiver indisponível. `promtool test rules` pode validar as regras em `observability/alerts.test.yml`.
 
@@ -587,6 +592,24 @@ Emissão e autorização exigem `Idempotency-Key` de 1 a 128 caracteres, sem esp
 Uma autorização aprovada fica `Authorized` e transfere o valor disponível para uma conta contábil interna de reserva. `settle` movimenta toda a reserva para compensação fictícia e `cancel` devolve todo o valor à conta; ambos não aceitam corpo. Repetir a mesma finalização retorna o estado existente, sem novos lançamentos; a ação oposta ou a finalização de saldo insuficiente retorna `409`. Em concorrência, somente uma finalização é aplicada. Cada mudança efetiva e seu evento de auditoria são transacionais.
 
 **As reservas não expiram automaticamente:** permanecem bloqueadas até liquidação integral ou cancelamento manual. `GET /api/v1/debit-authorizations/pending?accountId={id}` lista somente autorizações `Authorized` daquela conta. A rota exige perfil `operador` e vínculo com a conta quando OIDC está ativo; conta inexistente ou sem vínculo retorna `404`. O tamanho padrão é 50, máximo 100; use `nextCursor.createdAt` e `nextCursor.id` como `beforeCreatedAt` e `beforeId` para paginar. A consulta não retorna uma contagem total nem inclui autorizações liquidadas, canceladas ou sem saldo. Há lançamentos de reserva e liberação no extrato. Para essa consulta, a migration `AddPendingDebitAuthorizationIndex` cria um índice parcial somente para autorizações abertas.
+
+#### Procedimento operacional de reservas fictícias
+
+1. Com perfil `operador` e vínculo de conta em OIDC, consulte `GET /api/v1/debit-authorizations/pending?accountId=<id>&pageSize=100`. Para cada página seguinte, envie `nextCursor.createdAt` codificado na URL como `beforeCreatedAt` e `nextCursor.id` como `beforeId`. As páginas não são snapshot: reservas podem mudar durante a consulta; reinicie-a para conferir mudanças recentes.
+2. Consulte `GET /api/v1/debit-authorizations/<id>` e o extrato `GET /api/v1/accounts/<accountId>/statement`. Verifique conta, valor, estado e `reservationEntryId`. No banco, um operador autorizado pode conferir as partidas da reserva com a consulta abaixo: o lançamento deve estar confirmado, ter pelo menos duas partidas e soma zero. A conferência é somente leitura; não altere o ledger manualmente.
+
+   ```sql
+   SELECT e."Id", e."Posted", count(p."LedgerAccountId") AS partidas,
+          COALESCE(sum(p."AmountMinor"), 0) AS soma_centavos
+   FROM "LedgerEntries" e
+   LEFT JOIN "LedgerPostings" p ON p."EntryId" = e."Id"
+   WHERE e."Id" = '<reservationEntryId>'::uuid
+   GROUP BY e."Id", e."Posted";
+   ```
+
+3. Após decisão operacional, com perfil `financeiro` e vínculo de conta, execute **uma** das ações sem corpo: `POST /api/v1/debit-authorizations/<id>/settle` para liquidação integral ou `POST /api/v1/debit-authorizations/<id>/cancel` para devolver integralmente a reserva. Um alerta ou a idade da reserva não autoriza automaticamente nenhuma ação.
+4. Consulte novamente a autorização, o saldo e o extrato. Confirme estado `Settled` ou `Cancelled`, `finalizationEntryId` e lançamento balanceado usando a mesma consulta. A mesma finalização pode ser repetida sem novo lançamento; a ação oposta retorna `409`. Em concorrência, confira o estado final, pois outra requisição pode ter finalizado primeiro.
+5. Consulte a auditoria pelo ID da autorização usando a consulta da seção **Auditoria operacional**: alterações efetivas geram `CardAuthorize` e `CardSettle` ou `CardCancel`. Repetições idempotentes não criam novo evento. Com autenticação local desativada, o ator é `LocalAnonymous`, sem identificação individual; use OIDC para identificar o executor.
 
 A migration `AddDebitCard` foi aplicada ao banco local em 27/11/2026 e `AddPendingDebitAuthorizationIndex` em 01/12/2026, ambas após backup validado. As migrations não são aplicadas automaticamente ao iniciar a API.
 

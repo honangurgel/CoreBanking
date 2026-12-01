@@ -47,3 +47,41 @@ tests:
         exp_alerts:
           - exp_labels: { severity: warning }
             exp_annotations: { summary: "Sem métricas de backlog do worker" }
+  - interval: 1m
+    input_series:
+      - series: 'corebanking_debit_authorization_open_oldest_age_seconds{instance="w1"}'
+        values: '86400 86400 86401x8'
+      - series: 'corebanking_debit_authorization_open_sampled_seconds{instance="w1"}'
+        values: '0+60x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CoreBankingDebitAuthorizationOld
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CoreBankingDebitAuthorizationOld
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: CoreBankingDebitAuthorizationOld
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "Reserva de cartão aberta há mais de 24 horas" }
+      - eval_time: 7m
+        alertname: CoreBankingDebitAuthorizationMetricsStale
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'corebanking_debit_authorization_open_sampled_seconds{instance="w1"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: CoreBankingDebitAuthorizationMetricsStale
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "Métricas de reservas de cartão ausentes ou desatualizadas" }
+  - interval: 1m
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CoreBankingDebitAuthorizationMetricsStale
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: "Métricas de reservas de cartão ausentes ou desatualizadas" }

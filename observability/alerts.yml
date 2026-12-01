@@ -40,3 +40,17 @@ groups:
           severity: warning
         annotations:
           summary: "Sem métricas de backlog do worker"
+      - alert: CoreBankingDebitAuthorizationOld
+        expr: max(corebanking_debit_authorization_open_oldest_age_seconds) > 86400
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reserva de cartão aberta há mais de 24 horas"
+      - alert: CoreBankingDebitAuthorizationMetricsStale
+        expr: (time() - max(corebanking_debit_authorization_open_sampled_seconds) > 120) or absent(corebanking_debit_authorization_open_sampled_seconds)
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Métricas de reservas de cartão ausentes ou desatualizadas"
