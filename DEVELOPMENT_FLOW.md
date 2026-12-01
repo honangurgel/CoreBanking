@@ -122,7 +122,7 @@ Este documento define a sequência de implementação do CoreBanking. O objetivo
 
 **Objetivo:** tornar falhas e gargalos detectáveis e o comportamento seguro para uma demonstração.
 
-**Status:** a API expõe verificações de vida e prontidão para PostgreSQL, RabbitMQ e simulador. Elas não verificam o funcionamento dos workers ou a integridade dos dados. API, worker e simulador produzem logs estruturados correlacionáveis por identificadores de Pix e transferências. Há métricas do worker, backlog persistido e mensagens prontas no RabbitMQ, com exportação opcional para Prometheus, painel Grafana e regras locais sem notificações. A reconciliação de saldos é amostrada em lotes e emite métricas somente ao completar uma varredura. Tracing local opcional e tempo observado de entrega RabbitMQ foram implementados, sujeitos às limitações do README; o tempo observado não é a idade da mensagem mais antiga. O tracing foi validado no CI Linux, mas a política Code Integrity bloqueou uma DLL no Windows de desenvolvimento. A API suporta OIDC com perfis independentes, vínculos explícitos de conta e modo local de desenvolvimento sem autenticação. Eventos operacionais e alterações de vínculos são auditados transacionalmente. Clientes permanecem globais para operadores; a aplicação não é adequada à exposição pública.
+**Status:** a API expõe verificações de vida e prontidão para PostgreSQL, RabbitMQ e simulador. Elas não verificam o funcionamento dos workers ou a integridade dos dados. API, worker e simulador produzem logs estruturados correlacionáveis por identificadores de Pix e transferências. Há métricas do worker, backlog persistido e mensagens prontas no RabbitMQ, com exportação opcional para Prometheus, painel Grafana e regras locais sem notificações. A reconciliação de saldos é amostrada em lotes e emite métricas somente ao completar uma varredura. Tracing local opcional e tempo observado de entrega RabbitMQ foram implementados, sujeitos às limitações do README; o tempo observado não é a idade da mensagem mais antiga. O tracing foi validado no CI Linux, mas a política Code Integrity bloqueou uma DLL no Windows de desenvolvimento. A API suporta OIDC com perfis independentes, vínculos explícitos de cliente e conta e modo local de desenvolvimento sem autenticação. Eventos operacionais e alterações de vínculos são auditados transacionalmente. A migration de vínculos de cliente foi aplicada ao banco local compartilhado em 01/12/2026 após backup restaurado e migration testada em cópia isolada; a aplicação não é adequada à exposição pública.
 
 - Adicionar logs estruturados e correlação de ponta a ponta por operação.
 - Instrumentar métricas de taxa, latência, tamanho/idade das filas, retries, falhas e divergência entre ledger e projeção.
@@ -131,6 +131,35 @@ Este documento define a sequência de implementação do CoreBanking. O objetivo
 - Documentar procedimentos de reprocessamento e inspeção da fila de falhas.
 
 **Concluída quando:** falhas simuladas são observáveis, nenhuma falha é convertida silenciosamente em sucesso e nenhuma credencial é necessária no repositório.
+
+#### Isolamento OIDC de clientes
+
+**Situação:** implementado nesta branch; migration aplicada ao banco local compartilhado, ainda sem concessões de cliente. O corte da aplicação exige implantação coordenada. Versões anteriores permitem que `operador` consulte qualquer cliente conhecido e abra uma conta para ele. Os vínculos de conta existentes restringem as operações associadas à conta, mas não substituem os novos vínculos de cliente.
+
+**Modelo:** manter um vínculo explícito por cliente e pelo par exato `(iss, sub)` do access token validado, independente dos vínculos de conta. Reutilizar a validação de identidade e o padrão de auditoria e revogação já utilizados nas contas. Permissões de cliente não concedem automaticamente acesso às contas existentes; vínculos de conta também não concedem consulta ou abertura de conta para o cliente. Perfis continuam independentes. Isso limita o acesso por identidade, mas não constitui isolamento de tenants nem protege acesso direto ao banco.
+
+| Operação | Comportamento em OIDC |
+| --- | --- |
+| Criar cliente | Exigir `operador` e identidade válida; criar cliente, vínculo do criador e auditoria na mesma transação. |
+| Consultar cliente | Exigir `operador` e vínculo de cliente; cliente inexistente ou sem vínculo retorna `404`. |
+| Abrir conta | Exigir `operador` e vínculo de cliente; criar conta, conta contábil e vínculo de conta do criador na mesma transação. Cliente inexistente ou sem vínculo retorna `404`. |
+| Conceder ou revogar vínculo de cliente | Exigir `administrador` e identidade válida; permitir gestão mesmo sem vínculo prévio, como na gestão de contas. Registrar concessões e revogações efetivas com ator e alvo, atomicamente; repetição não gera auditoria adicional. |
+| Operações de contas existentes | Preservar os vínculos e perfis atuais. O acesso à conta continua permitindo ver os identificadores presentes nas respostas; não implica acesso ao cadastro completo do cliente. |
+
+O modo `Disabled` deve continuar limitado ao desenvolvimento local, sem gestão nem verificação de vínculos. Não criar concessões para `LocalAnonymous`. A autorização OIDC deve falhar de forma fechada se a identidade ou o armazenamento de vínculos estiver indisponível; erros de infraestrutura não devem ser convertidos em sucesso nem em ausência de vínculo.
+
+**Concorrência:** a verificação de vínculo de cliente mantém proteção até o fim da consulta ou da abertura de conta, de forma equivalente à proteção de revogação de conta. Uma revogação confirmada impede novas operações; as que já adquiriram proteção podem terminar. A abertura verifica o vínculo de cliente antes de criar a conta e seu vínculo; as rotas existentes de conta não adquirem vínculo de cliente.
+
+**Migração e implantação propostas:**
+
+1. Criar esquema de vínculos e auditoria sem alterar dados ou conceder acesso automaticamente. Clientes históricos, inclusive os criados em `Disabled`, não têm identidade de criador confiável; não inferir proprietários de nomes, contas ou auditorias antigas.
+2. Em cópia isolada, inventariar clientes e propor vínculos a partir de uma relação explicitamente revisada e aprovada pelo responsável. Testar as concessões administrativas auditadas; clientes sem atribuição aprovada permanecem inacessíveis em OIDC. Não alterar os vínculos de conta existentes.
+3. Antes do corte, revisar compatibilidade de consumidores, validar backup e restauração e testar a migração em cópia isolada. Suspender o tráfego e retirar as instâncias antigas; aplicar a migration somente com autorização, conceder os vínculos aprovados por uma instância nova restrita ao administrador e verificar as concessões antes de reabrir o acesso. Não ativar a proteção em apenas parte das instâncias.
+4. Após o corte, conferir acessos, auditoria, operações e reconciliação do ledger. Reversão exige plano revisado e coordenação: voltar a uma versão antiga reabre o acesso global aos clientes. Não apagar vínculos ou auditoria como atalho de reversão.
+
+**Critérios de aceite para a implementação:** testar identidades com mesmo `sub` e emissores distintos, ausência ou duplicidade de claims, perfis insuficientes, clientes inexistentes e sem vínculo, concessão e revogação idempotentes e falha de auditoria com rollback. Cobrir abertura e consulta concorrentes com revogação, contas e clientes históricos sem concessão, preservação dos vínculos de conta e do modo `Disabled`, além de migração, corte e reversão em ambiente isolado. Nenhuma concessão de cliente deve liberar uma conta preexistente.
+
+**Code Integrity:** a avaliação administrativa permanece bloqueada até análise pelo responsável; o procedimento e as evidências conhecidas estão no README. A política não foi alterada e não se deve contorná-la.
 
 ### 9. Teste de carga e demonstração end-to-end
 

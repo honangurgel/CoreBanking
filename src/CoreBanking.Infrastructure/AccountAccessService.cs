@@ -1,50 +1,20 @@
 using CoreBanking.Application;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
 
 namespace CoreBanking.Infrastructure;
 
 public sealed class AccountAccessService(BankingDbContext db) : IAccountAccess, IAsyncDisposable
 {
-    private NpgsqlConnection? accessConnection;
-    private NpgsqlTransaction? accessTransaction;
+    private readonly AccessGrantLock accessLock = new(db, "|CoreBanking.AccountAccess", """
+        SELECT 1 FROM "AccountAccessGrants"
+        WHERE "AccountId" = @id AND "Issuer" = @issuer AND "Subject" = @subject
+        FOR SHARE
+        """);
 
-    public async Task<bool> HasAccessAsync(AuditActor actor, Guid accountId, CancellationToken cancellationToken)
-    {
-        if (actor.Kind != "Oidc") return false;
-        if (accessConnection is null)
-        {
-            var settings = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString());
-            settings.ApplicationName += "|CoreBanking.AccountAccess";
-            accessConnection = new NpgsqlConnection(settings.ConnectionString);
-            await accessConnection.OpenAsync(cancellationToken);
-            accessTransaction = await accessConnection.BeginTransactionAsync(cancellationToken);
-        }
+    public Task<bool> HasAccessAsync(AuditActor actor, Guid accountId, CancellationToken cancellationToken) =>
+        accessLock.HasAccessAsync(actor, accountId, cancellationToken);
 
-        await using var command = new NpgsqlCommand("""
-            SELECT 1 FROM "AccountAccessGrants"
-            WHERE "AccountId" = @account AND "Issuer" = @issuer AND "Subject" = @subject
-            FOR SHARE
-            """, accessConnection, accessTransaction);
-        command.Parameters.AddWithValue("account", accountId);
-        command.Parameters.AddWithValue("issuer", actor.Issuer!);
-        command.Parameters.AddWithValue("subject", actor.Subject!);
-        return await command.ExecuteScalarAsync(cancellationToken) is not null;
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        try
-        {
-            if (accessTransaction is not null) await accessTransaction.DisposeAsync();
-        }
-        finally
-        {
-            if (accessConnection is not null) await accessConnection.DisposeAsync();
-            accessTransaction = null;
-            accessConnection = null;
-        }
-    }
+    public ValueTask DisposeAsync() => accessLock.DisposeAsync();
 
     public async Task<bool> ChangeAsync(AuditActor actor, Guid accountId, string issuer, string subject,
         bool grant, CancellationToken cancellationToken)
