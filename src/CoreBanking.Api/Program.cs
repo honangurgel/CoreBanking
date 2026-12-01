@@ -67,6 +67,7 @@ builder.Services.AddDbContext<BankingDbContext>(options =>
 builder.Services.AddScoped<IBankingRepository, BankingRepository>();
 builder.Services.AddScoped<IAccountStatementService, AccountStatementService>();
 builder.Services.AddScoped<IAccountAccess, AccountAccessService>();
+builder.Services.AddScoped<ICustomerAccess, CustomerAccessService>();
 builder.Services.AddScoped<ITransferService, TransferService>();
 builder.Services.AddScoped<IDepositService, DepositService>();
 builder.Services.AddScoped<IPixService, PixService>();
@@ -131,6 +132,16 @@ async Task<bool> CanAccessAsync(HttpContext context, IAccountAccess access, Guid
     var actor = AuditActorResolver.Resolve(context, false);
     return actor is not null && await access.HasAccessAsync(actor, accountId, cancellationToken);
 }
+async Task<bool> CanAccessCustomerAsync(HttpContext context, ICustomerAccess access, Guid customerId, CancellationToken cancellationToken)
+{
+    if (authMode == "Disabled") return true;
+    var actor = AuditActorResolver.Resolve(context, false);
+    return actor is not null && await access.HasAccessAsync(actor, customerId, cancellationToken);
+}
+static bool ValidAccessIdentity(AccessRequest request) =>
+    !string.IsNullOrWhiteSpace(request.Issuer) && request.Issuer.Length <= 512 &&
+    request.Issuer == request.Issuer.Trim() && !string.IsNullOrWhiteSpace(request.Subject) &&
+    request.Subject.Length <= 256 && request.Subject == request.Subject.Trim();
 static string? IdempotencyKey(HttpRequest request)
 {
     if (!request.Headers.TryGetValue("Idempotency-Key", out var keys) || keys.Count != 1
@@ -169,7 +180,7 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions
     }
 });
 
-operators.MapPost("/customers", async (CreateCustomerRequest request, IBankingRepository repository, CancellationToken cancellationToken) =>
+operators.MapPost("/customers", async (CreateCustomerRequest request, HttpContext context, IBankingRepository repository, CancellationToken cancellationToken) =>
 {
     Customer customer;
     try
@@ -181,24 +192,28 @@ operators.MapPost("/customers", async (CreateCustomerRequest request, IBankingRe
         return Results.ValidationProblem(new Dictionary<string, string[]> { ["name"] = [exception.Message] });
     }
 
-    await repository.AddCustomerAsync(customer, cancellationToken);
+    var actor = AuditActorResolver.Resolve(context, authMode == "Disabled");
+    if (actor is null) return Results.Forbid();
+    await repository.AddCustomerAsync(customer, actor, cancellationToken);
     return Results.Created($"/api/v1/customers/{customer.Id}", customer);
 });
 
-operators.MapGet("/customers/{customerId:guid}", async (Guid customerId, IBankingRepository repository, CancellationToken cancellationToken) =>
+operators.MapGet("/customers/{customerId:guid}", async (Guid customerId, HttpContext context, ICustomerAccess access, IBankingRepository repository, CancellationToken cancellationToken) =>
 {
+    if (!await CanAccessCustomerAsync(context, access, customerId, cancellationToken)) return Results.NotFound();
     var customer = await repository.FindCustomerAsync(customerId, cancellationToken);
     return customer is null ? Results.NotFound() : Results.Ok(customer);
 });
 
-operators.MapPost("/accounts", async (OpenAccountRequest request, HttpContext context, IBankingRepository repository, CancellationToken cancellationToken) =>
+operators.MapPost("/accounts", async (OpenAccountRequest request, HttpContext context, ICustomerAccess access, IBankingRepository repository, CancellationToken cancellationToken) =>
 {
     if (request.CustomerId == Guid.Empty)
     {
         return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerId"] = ["O identificador do cliente é obrigatório."] });
     }
 
-    if (await repository.FindCustomerAsync(request.CustomerId, cancellationToken) is null)
+    if (!await CanAccessCustomerAsync(context, access, request.CustomerId, cancellationToken) ||
+        await repository.FindCustomerAsync(request.CustomerId, cancellationToken) is null)
     {
         return Results.NotFound(new { message = "Cliente não encontrado." });
     }
@@ -468,18 +483,30 @@ finance.MapPost("/debit-authorizations/{id:guid}/{action}", async (Guid id, stri
 });
 
 administrators.MapPost("/accounts/{accountId:guid}/access/{action}", async (
-    Guid accountId, string action, AccountAccessRequest request, HttpContext context,
+    Guid accountId, string action, AccessRequest request, HttpContext context,
     IAccountAccess access, CancellationToken cancellationToken) =>
 {
     if (authMode == "Disabled") return Results.NotFound();
     var actor = AuditActorResolver.Resolve(context, false);
     if (actor is null) return Results.Forbid();
     if (action is not ("grant" or "revoke")) return Results.NotFound();
-    if (string.IsNullOrWhiteSpace(request.Issuer) || request.Issuer.Length > 512 ||
-        request.Issuer != request.Issuer.Trim() || string.IsNullOrWhiteSpace(request.Subject) ||
-        request.Subject.Length > 256 || request.Subject != request.Subject.Trim())
+    if (!ValidAccessIdentity(request))
         return Results.ValidationProblem(new Dictionary<string, string[]> { ["identity"] = ["Informe emissor e identificador válidos."] });
-    return await access.ChangeAsync(actor, accountId, request.Issuer, request.Subject, action == "grant", cancellationToken)
+    return await access.ChangeAsync(actor, accountId, request.Issuer!, request.Subject!, action == "grant", cancellationToken)
+        ? Results.NoContent() : Results.NotFound();
+});
+
+administrators.MapPost("/customers/{customerId:guid}/access/{action}", async (
+    Guid customerId, string action, AccessRequest request, HttpContext context,
+    ICustomerAccess access, CancellationToken cancellationToken) =>
+{
+    if (authMode == "Disabled") return Results.NotFound();
+    var actor = AuditActorResolver.Resolve(context, false);
+    if (actor is null) return Results.Forbid();
+    if (action is not ("grant" or "revoke")) return Results.NotFound();
+    if (!ValidAccessIdentity(request))
+        return Results.ValidationProblem(new Dictionary<string, string[]> { ["identity"] = ["Informe emissor e identificador válidos."] });
+    return await access.ChangeAsync(actor, customerId, request.Issuer!, request.Subject!, action == "grant", cancellationToken)
         ? Results.NoContent() : Results.NotFound();
 });
 
@@ -493,7 +520,7 @@ public sealed record CreateDepositRequest(Guid AccountId, long AmountMinor);
 public sealed record CreatePixKeyRequest(Guid AccountId);
 public sealed record CreateDebitCardRequest(Guid AccountId);
 public sealed record DebitAuthorizationRequest(long AmountMinor);
-public sealed record AccountAccessRequest(string? Issuer, string? Subject);
+public sealed record AccessRequest(string? Issuer, string? Subject);
 
 public partial class Program
 {

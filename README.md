@@ -151,7 +151,7 @@ Aumentar o número de workers não deve permitir exceder o limite configurado pa
 - Não usar CPFs, chaves Pix ou dados de cartões de pessoas reais. Dados de exemplo devem ser claramente identificados como fictícios e não devem ser usados para validar identidades reais.
 - O simulador externo não fará chamadas de rede ao BACEN nem a participantes do Pix.
 
-Os perfis HTTP e as portas do Compose usam loopback. Em `Development`, a configuração explícita `Authentication:Mode=Disabled` desativa a autenticação e rejeita conexões cujo endereço remoto não seja loopback; **não coloque um proxy na frente desse modo**, pois conexões encaminhadas podem parecer locais. Em outros ambientes, desativá-la é proibido e a API exige OIDC configurado. O simulador não tem autenticação. Mesmo com OIDC e vínculos de conta, clientes são globais para operadores, não há TLS obrigatório na API nem garantias para produção: não exponha os serviços nem use dados reais. `/health` e `/health/ready` são anônimos; o último expõe o estado das dependências. O rate limit é local a cada instância.
+Os perfis HTTP e as portas do Compose usam loopback. Em `Development`, a configuração explícita `Authentication:Mode=Disabled` desativa a autenticação e rejeita conexões cujo endereço remoto não seja loopback; **não coloque um proxy na frente desse modo**, pois conexões encaminhadas podem parecer locais. Em outros ambientes, desativá-la é proibido e a API exige OIDC configurado. O simulador não tem autenticação. Mesmo com OIDC e vínculos, não há isolamento de tenants, TLS obrigatório na API ou garantias para produção: não exponha os serviços nem use dados reais. `/health` e `/health/ready` são anônimos; o último expõe o estado das dependências. O rate limit é local a cada instância.
 
 Os valores padrão do Compose e exemplos no README são exclusivamente locais; alterá-los não torna o projeto adequado à produção. Arquivos `.env` e `.env.*` são ignorados pelo Git, exceto `.env.example`, que deve conter somente exemplos sem segredos. Revise logs e configurações antes de compartilhá-los, e não habilite o registro de dados sensíveis do EF Core. Não há política automatizada de retenção ou exclusão de dados fictícios; use uma base isolada para cada demonstração ou teste.
 
@@ -163,9 +163,9 @@ A API aceita access tokens JWT assinados com RS256 por um provedor OIDC, validan
 | --- | --- |
 | `operador` | Cadastro de clientes, contas e chaves Pix; consultas de operações e reservas da própria conta autorizada |
 | `financeiro` | Criação de depósitos, transferências e operações Pix; emissão e movimentação de cartões de débito fictícios |
-| `administrador` | Reprocessamento de operações Pix e gestão de vínculos de contas |
+| `administrador` | Reprocessamento de operações Pix e gestão de vínculos de clientes e contas |
 
-Sem token válido, as rotas protegidas respondem `401`; sem o perfil exigido, `403`. Além do perfil, as rotas de conta exigem o vínculo descrito abaixo. Os perfis e vínculos não substituem gestão de credenciais, proteção contra abuso ou segregação dos cadastros de clientes.
+Sem token válido, as rotas protegidas respondem `401`; sem o perfil exigido, `403`. Além do perfil, as rotas de clientes e contas exigem os vínculos descritos abaixo. Os perfis e vínculos não substituem gestão de credenciais ou proteção contra abuso.
 
 Para experimentar com Keycloak local e gratuito, defina credenciais temporárias em variáveis de ambiente e execute o perfil opcional:
 
@@ -188,27 +188,31 @@ dotnet run --project .\src\CoreBanking.Api
 
 Envie `Authorization: Bearer <access-token>` nas rotas protegidas. HTTP para discovery só é aceito em `Development` e para loopback; nos demais ambientes a autoridade deve ser HTTPS. O Keycloak `start-dev`, sua base efêmera e o modo sem autenticação servem apenas para testes locais. Reiniciar a API com outro modo requer alterar as variáveis e reiniciar o processo.
 
-### Acesso a contas
+### Acesso a clientes e contas
 
-Em OIDC, o vínculo identifica uma conta pelo par exato `iss` e `sub` do access token validado. A abertura cria automaticamente o vínculo do operador que abriu a conta, na mesma transação da conta e do ledger. Contas preexistentes não recebem acesso automático. Cadastro e consulta de clientes continuam globais para operadores.
+Em OIDC, os vínculos identificam uma conta ou um cliente pelo par exato `iss` e `sub` do access token validado. Criar um cliente registra seu vínculo com o criador e a auditoria na mesma transação. Consultar o cliente ou abrir conta exige seu vínculo; cliente inexistente ou sem vínculo retorna `404`. A abertura cria o vínculo de conta para o operador na mesma transação da conta e do ledger. Os vínculos são independentes: acesso ao cliente não concede acesso às contas existentes, nem acesso à conta concede consulta ao cadastro do cliente. Respostas de conta ainda incluem o identificador do cliente.
 
-Um administrador pode conceder ou revogar um vínculo, inclusive o próprio, sem vínculo prévio com a conta:
+Clientes e contas preexistentes não recebem vínculos automáticos. A migration `20261201095000_AddCustomerAccess` deve ser aplicada antes de executar esta versão; foi aplicada ao banco local compartilhado em 01/12/2026 após backup restaurado e migration testada em cópia isolada. Em OIDC, clientes históricos sem vínculo ficam inacessíveis para consulta e abertura de conta até concessão administrativa explícita. Os vínculos de conta existentes não são alterados. Antes de migrar outras bases, faça backup e teste sua restauração, revise e aprove os vínculos históricos e coordene a substituição de todas as instâncias antigas, que ainda expõem clientes globalmente. Não infira identidades automaticamente. O plano e os riscos de reversão estão em [DEVELOPMENT_FLOW.md](./DEVELOPMENT_FLOW.md#isolamento-oidc-de-clientes).
+
+Um administrador pode conceder ou revogar um vínculo, inclusive o próprio, sem vínculo prévio com o recurso:
 
 ```text
 POST /api/v1/accounts/{accountId}/access/grant
 POST /api/v1/accounts/{accountId}/access/revoke
+POST /api/v1/customers/{customerId}/access/grant
+POST /api/v1/customers/{customerId}/access/revoke
 Content-Type: application/json
 
 {"issuer":"https://issuer.example/realms/corebanking","subject":"operador-ficticio"}
 ```
 
-Use o emissor e subject exatos emitidos pelo provedor configurado. Concessões e revogações repetidas respondem `204` sem criar novo evento; conta inexistente responde `404`. Alterações efetivas são auditadas com executor e alvo na mesma transação; falha de auditoria reverte a alteração. `AccountAccessAudit` não permite alteração ou exclusão comuns; como a auditoria operacional, exige retenção e proteção administrativas e não impede adulteração por administrador do banco.
+Use o emissor e subject exatos emitidos pelo provedor configurado. Concessões e revogações repetidas respondem `204` sem criar novo evento; recurso inexistente responde `404`. Alterações efetivas são auditadas com executor e alvo na mesma transação; falha de auditoria reverte a alteração. `AccountAccessAudit` e `CustomerAccessAudit` não permitem alteração ou exclusão comuns; como a auditoria operacional, exigem retenção e proteção administrativas e não impedem adulteração por administrador do banco.
 
 Consultas de conta, extrato, depósitos, Pix, cartões e reservas pendentes, criações de depósito, chave ou operação Pix, reprocessamentos Pix e operações de cartão exigem vínculo com a conta. Transferências, inclusive consultas e replays, exigem vínculo com origem **e** destino. Sem vínculo, a API responde `404`. Perfis continuam independentes, de modo que administrar vínculos não concede outros perfis.
 
-Uma requisição autorizada mantém um bloqueio compartilhado no vínculo até o fim da requisição; a revogação aguarda requisições que já adquiriram esse bloqueio. Quando ela é confirmada, novas verificações não aceitam o vínculo removido. Processamento assíncrono já aceito continua independentemente de revogação. A verificação usa uma segunda conexão PostgreSQL, em pool separado, durante a requisição; dimensione conexões e monitore contenção e timeouts. O bloqueio protege os endpoints da API, não acessos diretos ao banco ou chamadas internas aos serviços.
+Uma requisição autorizada mantém um bloqueio compartilhado no vínculo de cliente ou conta até o fim da requisição; a revogação aguarda requisições que já adquiriram esse bloqueio. Quando ela é confirmada, novas verificações não aceitam o vínculo removido. Processamento assíncrono já aceito continua independentemente de revogação. A verificação usa uma segunda conexão PostgreSQL, em pool separado por tipo de vínculo, durante a requisição; dimensione conexões e monitore contenção e timeouts. O bloqueio protege os endpoints da API, não acessos diretos ao banco ou chamadas internas aos serviços.
 
-No modo local `Disabled`, não há verificação ou criação automática de vínculo e a gestão de vínculos não está disponível. As migrations de acesso e escopo de idempotência devem ser aplicadas antes de usar esta versão.
+No modo local `Disabled`, não há verificação ou criação automática de vínculos de clientes ou contas e a gestão de vínculos não está disponível.
 
 ### Auditoria operacional
 
@@ -550,6 +554,7 @@ A duração efetiva superou a mínima no segundo cenário porque o teste aguardo
 | `GET` | `/health/ready` | Verificar conectividade das dependências |
 | `POST` | `/api/v1/customers` | Cadastrar cliente fictício |
 | `GET` | `/api/v1/customers/{customerId}` | Consultar cliente |
+| `POST` | `/api/v1/customers/{customerId}/access/{grant ou revoke}` | Administrar vínculo de cliente em OIDC |
 | `POST` | `/api/v1/accounts` | Abrir conta |
 | `GET` | `/api/v1/accounts/{accountId}` | Consultar conta e saldo em centavos (`balanceMinor`, moeda `BRL`) |
 | `GET` | `/api/v1/accounts/{accountId}/statement` | Consultar extrato contábil paginado |

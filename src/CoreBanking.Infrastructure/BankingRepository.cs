@@ -30,10 +30,14 @@ public sealed class BankingRepository(BankingDbContext db) : IBankingRepository
             ?? throw new InvalidOperationException($"A conta {id} não possui conta contábil."));
     }
 
-    public async Task AddCustomerAsync(Customer customer, CancellationToken cancellationToken)
+    public async Task AddCustomerAsync(Customer customer, AuditActor actor, CancellationToken cancellationToken)
     {
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         db.Customers.Add(customer);
         await db.SaveChangesAsync(cancellationToken);
+        if (actor.Kind == "Oidc")
+            await CustomerAccessService.ChangeWithinTransactionAsync(db, actor, customer.Id, actor.Issuer!, actor.Subject!, true, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
     }
 
     public async Task AddAccountAsync(Account account, AuditActor actor, CancellationToken cancellationToken)

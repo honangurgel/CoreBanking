@@ -262,7 +262,7 @@ public sealed class AccountAccessTests : IAsyncLifetime
         await using var db = CreateContext();
         var repository = new BankingRepository(db);
         var customer = Customer.Create("Cliente fictício");
-        await repository.AddCustomerAsync(customer, CancellationToken.None);
+        await repository.AddCustomerAsync(customer, AuditActor.Local("request"), CancellationToken.None);
         await db.Database.ExecuteSqlRawAsync("""
             CREATE FUNCTION reject_access_audit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'injected access audit failure'; END; $$;
@@ -276,6 +276,209 @@ public sealed class AccountAccessTests : IAsyncLifetime
         await using var verify = CreateContext();
         Assert.False(await verify.Accounts.AnyAsync(item => item.Id == account.Id));
         Assert.False(await verify.LedgerAccounts.AnyAsync(item => item.CustomerAccountId == account.Id));
+    }
+
+    [Fact]
+    public async Task CustomerGrants_IsolateReadsAndAccountCreation_WithoutChangingAccountGrants()
+    {
+        using var rsa = RSA.Create(2048);
+        var key = new RsaSecurityKey(rsa) { KeyId = "customer-access-test" };
+        using var api = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Production");
+            builder.UseSetting("ConnectionStrings:Banking", postgres.GetConnectionString());
+            builder.UseSetting("Authentication:Mode", "Oidc");
+            builder.UseSetting("Authentication:Authority", Issuer);
+            builder.UseSetting("Authentication:Audience", Audience);
+            builder.ConfigureTestServices(services =>
+                services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
+                {
+                    var config = new OpenIdConnectConfiguration { Issuer = Issuer };
+                    config.SigningKeys.Add(key);
+                    options.Configuration = config;
+                    options.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(config);
+                }));
+        });
+        HttpClient Client(string subject, params string[] roles)
+        {
+            var claims = roles.Select(role => new Claim("roles", role)).ToList();
+            claims.Add(new Claim("sub", subject));
+            claims.Add(new Claim("typ", "Bearer"));
+            var jwt = new JwtSecurityToken(Issuer, Audience, claims, expires: DateTime.UtcNow.AddMinutes(10),
+                signingCredentials: new SigningCredentials(key, SecurityAlgorithms.RsaSha256));
+            var client = api.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", new JwtSecurityTokenHandler().WriteToken(jwt));
+            return client;
+        }
+
+        using var alice = Client("alice", "operador");
+        using var bob = Client("bob", "operador");
+        using var admin = Client("admin", "administrador");
+        HttpClient ClientWithSubjects(params string[] subjects)
+        {
+            var claims = new List<Claim> { new("roles", "operador"), new("typ", "Bearer") };
+            claims.AddRange(subjects.Select(subject => new Claim("sub", subject)));
+            var jwt = new JwtSecurityToken(Issuer, Audience, claims, expires: DateTime.UtcNow.AddMinutes(10),
+                signingCredentials: new SigningCredentials(key, SecurityAlgorithms.RsaSha256));
+            var client = api.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", new JwtSecurityTokenHandler().WriteToken(jwt));
+            return client;
+        }
+        using var missingSubject = ClientWithSubjects();
+        using var duplicateSubject = ClientWithSubjects("alice", "bob");
+        Assert.Equal(HttpStatusCode.Forbidden, (await missingSubject.PostAsJsonAsync("/api/v1/customers", new { name = "Sem identidade" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await duplicateSubject.PostAsJsonAsync("/api/v1/customers", new { name = "Identidade duplicada" })).StatusCode);
+        using var created = await alice.PostAsJsonAsync("/api/v1/customers", new { name = "Cliente fictício" });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var customer = (await created.Content.ReadFromJsonAsync<IdResponse>())!.Id;
+        Assert.Equal(HttpStatusCode.OK, (await alice.GetAsync($"/api/v1/customers/{customer}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await bob.GetAsync($"/api/v1/customers/{customer}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await bob.PostAsJsonAsync("/api/v1/accounts", new { customerId = customer })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync($"/api/v1/customers/{Guid.NewGuid()}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await missingSubject.GetAsync($"/api/v1/customers/{customer}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await duplicateSubject.PostAsJsonAsync("/api/v1/accounts", new { customerId = customer })).StatusCode);
+        var accessPath = $"/api/v1/customers/{customer}/access";
+        var identity = new { issuer = Issuer, subject = "bob" };
+        Assert.Equal(HttpStatusCode.Forbidden, (await bob.PostAsJsonAsync($"{accessPath}/grant", identity)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync($"{accessPath}/grant", new { issuer = Issuer, subject = " bob " })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.PostAsJsonAsync($"/api/v1/customers/{Guid.NewGuid()}/access/grant", identity)).StatusCode);
+        using var aliceAccountResponse = await alice.PostAsJsonAsync("/api/v1/accounts", new { customerId = customer });
+        Assert.Equal(HttpStatusCode.Created, aliceAccountResponse.StatusCode);
+        var aliceAccount = (await aliceAccountResponse.Content.ReadFromJsonAsync<IdResponse>())!.Id;
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync($"{accessPath}/grant", identity)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync($"{accessPath}/grant", identity)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await bob.GetAsync($"/api/v1/customers/{customer}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await bob.GetAsync($"/api/v1/accounts/{aliceAccount}")).StatusCode);
+        using var bobAccountResponse = await bob.PostAsJsonAsync("/api/v1/accounts", new { customerId = customer });
+        Assert.Equal(HttpStatusCode.Created, bobAccountResponse.StatusCode);
+        var bobAccount = (await bobAccountResponse.Content.ReadFromJsonAsync<IdResponse>())!.Id;
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync($"{accessPath}/revoke", identity)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync($"{accessPath}/revoke", identity)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await bob.GetAsync($"/api/v1/customers/{customer}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await bob.PostAsJsonAsync("/api/v1/accounts", new { customerId = customer })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await bob.GetAsync($"/api/v1/accounts/{bobAccount}")).StatusCode);
+
+        await using var db = CreateContext();
+        var audit = await db.Database.SqlQueryRaw<CustomerAccessAudit>("""
+            SELECT "Action", "CustomerId", "TargetSubject", "ActorSubject"
+            FROM "CustomerAccessAudit" ORDER BY "OccurredAt", "Id"
+            """).ToListAsync();
+        Assert.Equal(3, audit.Count);
+        Assert.Single(audit, item => item.CustomerId == customer && item.Action == "Grant" && item.ActorSubject == "alice");
+        Assert.Single(audit, item => item.CustomerId == customer && item.Action == "Grant" && item.ActorSubject == "admin" && item.TargetSubject == "bob");
+        Assert.Single(audit, item => item.CustomerId == customer && item.Action == "Revoke" && item.ActorSubject == "admin" && item.TargetSubject == "bob");
+        await Assert.ThrowsAsync<PostgresException>(() => db.Database.ExecuteSqlRawAsync("""UPDATE "CustomerAccessAudit" SET "Action" = 'Grant'"""));
+        await Assert.ThrowsAsync<PostgresException>(() => db.Database.ExecuteSqlRawAsync("""DELETE FROM "CustomerAccessAudit" """));
+        await Assert.ThrowsAsync<PostgresException>(() => db.Database.ExecuteSqlRawAsync("""TRUNCATE "CustomerAccessAudit" """));
+        await Assert.ThrowsAsync<PostgresException>(() => db.GetService<IMigrator>().MigrateAsync("20261201090000_AddPendingDebitAuthorizationIndex"));
+        await LoadTestHelpers.AssertLedgerAsync(db);
+    }
+
+    [Fact]
+    public async Task CustomerRevocation_WaitsForInFlightAccess_AndIdentitiesUseIssuerAndSubject()
+    {
+        await using var db = CreateContext();
+        var customer = Customer.Create("Cliente fictício");
+        await new BankingRepository(db).AddCustomerAsync(customer, AuditActor.Local("request"), CancellationToken.None);
+        var alice = AuditActor.Oidc(Issuer, "alice", "request");
+        var otherIssuer = AuditActor.Oidc("https://other.example", "alice", "request");
+        await using var grantDb = CreateContext();
+        await using var grantService = new CustomerAccessService(grantDb);
+        Assert.True(await grantService.ChangeAsync(alice, customer.Id, Issuer, "alice", true, CancellationToken.None));
+
+        await using var requestDb = CreateContext();
+        var requestAccess = new CustomerAccessService(requestDb);
+        await using var revokeDb = CreateContext();
+        await revokeDb.Database.OpenConnectionAsync();
+        var pid = ((NpgsqlConnection)revokeDb.Database.GetDbConnection()).ProcessID;
+        await using var revokeService = new CustomerAccessService(revokeDb);
+        try
+        {
+            Assert.False(await requestAccess.HasAccessAsync(otherIssuer, customer.Id, CancellationToken.None));
+            Assert.True(await requestAccess.HasAccessAsync(alice, customer.Id, CancellationToken.None));
+            var revoke = revokeService.ChangeAsync(alice, customer.Id, Issuer, "alice", false, CancellationToken.None);
+            await using var observer = CreateContext();
+            var timer = Stopwatch.StartNew();
+            var blocked = false;
+            while (timer.Elapsed < TimeSpan.FromSeconds(10) && !revoke.IsCompleted)
+            {
+                blocked = await observer.Database.SqlQuery<bool>($"""
+                    SELECT cardinality(pg_blocking_pids({pid})) > 0 AS "Value"
+                    """).SingleAsync();
+                if (blocked) break;
+                await Task.Delay(50);
+            }
+            Assert.True(blocked, "A revogação deveria aguardar o acesso autorizado.");
+            var account = Account.Open(customer.Id);
+            await new BankingRepository(requestDb).AddAccountAsync(account, alice, CancellationToken.None);
+            Assert.True(await requestDb.Accounts.AnyAsync(item => item.Id == account.Id));
+            await requestAccess.DisposeAsync();
+            Assert.True(await revoke.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            await requestAccess.DisposeAsync();
+        }
+        await using var nextDb = CreateContext();
+        await using var nextRequest = new CustomerAccessService(nextDb);
+        Assert.False(await nextRequest.HasAccessAsync(alice, customer.Id, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task CustomerAuditFailure_RollsBackCreationGrantAndRevocation()
+    {
+        await using var db = CreateContext();
+        var repository = new BankingRepository(db);
+        var actor = AuditActor.Oidc(Issuer, "alice", "request");
+        var existing = Customer.Create("Cliente existente fictício");
+        await repository.AddCustomerAsync(existing, actor, CancellationToken.None);
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE FUNCTION reject_customer_access_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'injected customer access audit failure'; END; $$;
+            CREATE TRIGGER reject_customer_access_audit_trigger BEFORE INSERT ON "CustomerAccessAudit"
+            FOR EACH ROW EXECUTE FUNCTION reject_customer_access_audit();
+            """);
+        var newCustomer = Customer.Create("Cliente novo fictício");
+        await Assert.ThrowsAsync<PostgresException>(() => repository.AddCustomerAsync(newCustomer, actor, CancellationToken.None));
+        await using var accessDb = CreateContext();
+        await using var access = new CustomerAccessService(accessDb);
+        await Assert.ThrowsAsync<PostgresException>(() => access.ChangeAsync(actor, existing.Id, Issuer, "bob", true, CancellationToken.None));
+        await Assert.ThrowsAsync<PostgresException>(() => access.ChangeAsync(actor, existing.Id, Issuer, "alice", false, CancellationToken.None));
+        await using var verify = CreateContext();
+        Assert.False(await verify.Customers.AnyAsync(item => item.Id == newCustomer.Id));
+        var subjects = await verify.Database.SqlQuery<string>($"""
+            SELECT "Subject" AS "Value" FROM "CustomerAccessGrants" WHERE "CustomerId" = {existing.Id}
+            """).ToListAsync();
+        Assert.Equal(["alice"], subjects);
+        Assert.Equal(1, await verify.Database.SqlQueryRaw<int>(
+            """SELECT count(*)::int AS "Value" FROM "CustomerAccessAudit" """).SingleAsync());
+    }
+
+    [Fact]
+    public async Task CustomerMigration_DoesNotGrantHistoricalCustomers_AndDisabledModeStillWorks()
+    {
+        await using var db = CreateContext();
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync("20261201090000_AddPendingDebitAuthorizationIndex");
+        var customer = Customer.Create("Cliente histórico fictício");
+        await new BankingRepository(db).AddCustomerAsync(customer, AuditActor.Local("request"), CancellationToken.None);
+        await migrator.MigrateAsync();
+        var actor = AuditActor.Oidc(Issuer, "alice", "request");
+        await using var access = new CustomerAccessService(db);
+        Assert.False(await access.HasAccessAsync(actor, customer.Id, CancellationToken.None));
+        using var api = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("ConnectionStrings:Banking", postgres.GetConnectionString());
+            builder.UseTestLoopback();
+        });
+        using var client = api.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"/api/v1/customers/{customer.Id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await client.PostAsJsonAsync("/api/v1/accounts", new { customerId = customer.Id })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync($"/api/v1/customers/{customer.Id}/access/grant",
+            new { issuer = Issuer, subject = "alice" })).StatusCode);
+        Assert.Equal(0, await db.Database.SqlQueryRaw<int>(
+            """SELECT count(*)::int AS "Value" FROM "CustomerAccessGrants" """).SingleAsync());
     }
 
     [Fact]
@@ -348,4 +551,5 @@ public sealed class AccountAccessTests : IAsyncLifetime
 
     private sealed record IdResponse(Guid Id);
     private sealed record AccessAudit(string Action, Guid AccountId, string TargetSubject, string ActorSubject);
+    private sealed record CustomerAccessAudit(string Action, Guid CustomerId, string TargetSubject, string ActorSubject);
 }

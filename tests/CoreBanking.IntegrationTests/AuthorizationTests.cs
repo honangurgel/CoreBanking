@@ -112,7 +112,9 @@ public sealed class AuthorizationTests
             (HttpMethod.Post, $"/api/v1/debit-authorizations/{id}/cancel", "financeiro"),
             (HttpMethod.Post, $"/api/v1/pix/operations/{id}/retry", "administrador"),
             (HttpMethod.Post, $"/api/v1/accounts/{id}/access/grant", "administrador"),
-            (HttpMethod.Post, $"/api/v1/accounts/{id}/access/revoke", "administrador")
+            (HttpMethod.Post, $"/api/v1/accounts/{id}/access/revoke", "administrador"),
+            (HttpMethod.Post, $"/api/v1/customers/{id}/access/grant", "administrador"),
+            (HttpMethod.Post, $"/api/v1/customers/{id}/access/revoke", "administrador")
         };
         foreach (var endpoint in endpoints)
         {
