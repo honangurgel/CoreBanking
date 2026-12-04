@@ -130,6 +130,8 @@ public sealed class AccountAccessTests : IAsyncLifetime
         using var deniedCard = await PostAsync(alice, "/api/v1/debit-cards", "alice-card", new { accountId = b });
         Assert.Equal(HttpStatusCode.NotFound, deniedCard.StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync($"/api/v1/debit-cards/{cardId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await alice.PostAsync($"/api/v1/debit-cards/{cardId}/block", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await alice.PostAsync($"/api/v1/debit-cards/{cardId}/unblock", null)).StatusCode);
         using var deniedAuthorization = await PostAsync(alice, $"/api/v1/debit-cards/{cardId}/authorizations", "denied", new { amountMinor = 1 });
         Assert.Equal(HttpStatusCode.NotFound, deniedAuthorization.StatusCode);
         using var authorization = await PostAsync(bob, $"/api/v1/debit-cards/{cardId}/authorizations", "bob-purchase", new { amountMinor = 1 });

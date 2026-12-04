@@ -37,13 +37,31 @@ public sealed class DebitCardService(BankingDbContext db) : IDebitCardService
         return card is null ? null : ToResult(card);
     }
 
+    public async Task<DebitCardResult?> SetBlockedAsync(Guid cardId, bool blocked, AuditActor actor,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var card = await db.DebitCards.FromSqlInterpolated(
+            $"""SELECT * FROM "DebitCards" WHERE "Id" = {cardId} FOR UPDATE""").SingleOrDefaultAsync(cancellationToken);
+        if (card is null) return null;
+        if (card.IsBlocked == blocked) return ToResult(card);
+        card.IsBlocked = blocked;
+        await db.SaveChangesAsync(cancellationToken);
+        await OperationAuditWriter.WriteAsync(db, actor, blocked ? "CardBlock" : "CardUnblock",
+            blocked ? "Blocked" : "Active", card.Id, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return ToResult(card);
+    }
+
     public async Task<DebitAuthorizationResponse> AuthorizeAsync(Guid cardId, long amountMinor, string key,
         AuditActor actor, CancellationToken cancellationToken)
     {
         if (amountMinor is <= 0 or > DebitCardRules.MaxAmountMinor)
             throw new ArgumentOutOfRangeException(nameof(amountMinor));
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var card = await db.DebitCards.AsNoTracking().SingleOrDefaultAsync(item => item.Id == cardId, cancellationToken);
+        var card = await db.DebitCards.FromSqlInterpolated(
+            $"""SELECT * FROM "DebitCards" WHERE "Id" = {cardId} FOR UPDATE""").AsNoTracking()
+            .SingleOrDefaultAsync(cancellationToken);
         if (card is null) return new(DebitCardOutcome.NotFound, null);
         await LockKeyAsync("authorization", card.AccountId, key, cancellationToken);
         var existing = await db.DebitAuthorizations.AsNoTracking().SingleOrDefaultAsync(
@@ -55,6 +73,7 @@ public sealed class DebitCardService(BankingDbContext db) : IDebitCardService
             return new(existing.Status == "InsufficientFunds" ? DebitCardOutcome.InsufficientFunds : DebitCardOutcome.Authorized,
                 ToResult(existing));
         }
+        if (card.IsBlocked) return new(DebitCardOutcome.Blocked, null);
 
         var accounts = await LockAccountsAsync(card.AccountId, ReserveAccountId, cancellationToken);
         var customer = accounts.SingleOrDefault(item => item.CustomerAccountId == card.AccountId)
@@ -182,7 +201,7 @@ public sealed class DebitCardService(BankingDbContext db) : IDebitCardService
         return now.AddTicks(-(now.Ticks % 10));
     }
 
-    private static DebitCardResult ToResult(DebitCardRecord card) => new(card.Id, card.AccountId, card.CreatedAt);
+    private static DebitCardResult ToResult(DebitCardRecord card) => new(card.Id, card.AccountId, card.CreatedAt, card.IsBlocked);
     private static DebitAuthorizationResult ToResult(DebitAuthorization operation) =>
         new(operation.Id, operation.CardId, operation.AccountId, operation.AmountMinor, operation.Status,
             operation.CreatedAt, operation.FinalizedAt, operation.ReservationEntryId, operation.FinalizationEntryId);

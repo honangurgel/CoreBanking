@@ -90,6 +90,7 @@ public sealed class BankingDbContext(DbContextOptions<BankingDbContext> options)
             entity.HasAlternateKey(card => new { card.Id, card.AccountId });
             entity.HasIndex(card => new { card.AccountId, card.IdempotencyKey }).IsUnique();
             entity.Property(card => card.IdempotencyKey).HasMaxLength(128).IsRequired();
+            entity.Property(card => card.IsBlocked).HasDefaultValue(false);
             entity.HasOne<Account>().WithMany().HasForeignKey(card => card.AccountId).OnDelete(DeleteBehavior.Restrict);
         });
         modelBuilder.Entity<DebitAuthorization>(entity =>

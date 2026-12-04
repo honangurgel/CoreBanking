@@ -414,6 +414,20 @@ operators.MapGet("/debit-cards/{id:guid}", async (Guid id, HttpContext context, 
     return Results.Ok(card);
 });
 
+finance.MapPost("/debit-cards/{id:guid}/{action}", async (Guid id, string action, HttpRequest httpRequest,
+    IAccountAccess access, IDebitCardService cards, CancellationToken cancellationToken) =>
+{
+    if (action is not ("block" or "unblock")) return Results.NotFound();
+    if (httpRequest.HttpContext.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true)
+        return Results.ValidationProblem(new Dictionary<string, string[]> { ["body"] = ["A alteração não aceita corpo."] });
+    var actor = AuditActorResolver.Resolve(httpRequest.HttpContext, authMode == "Disabled");
+    if (actor is null) return Results.Forbid();
+    var card = await cards.FindCardAsync(id, cancellationToken);
+    if (card is null || !await CanAccessAsync(httpRequest.HttpContext, access, card.AccountId, cancellationToken)) return Results.NotFound();
+    var result = await cards.SetBlockedAsync(id, action == "block", actor, cancellationToken);
+    return result is null ? Results.NotFound() : Results.Ok(result);
+});
+
 operators.MapGet("/debit-authorizations/pending", async (
     Guid? accountId, int? pageSize, DateTimeOffset? beforeCreatedAt, Guid? beforeId,
     HttpContext context, IAccountAccess access, IDebitCardService cards, CancellationToken cancellationToken) =>
@@ -449,6 +463,7 @@ finance.MapPost("/debit-cards/{id:guid}/authorizations", async (Guid id, DebitAu
         DebitCardOutcome.Authorized => Results.Created($"/api/v1/debit-authorizations/{response.Authorization!.Id}", response.Authorization),
         DebitCardOutcome.InsufficientFunds => Results.Conflict(response.Authorization),
         DebitCardOutcome.Conflict => Results.Conflict(new { message = "A chave de idempotência já foi utilizada com outros dados." }),
+        DebitCardOutcome.Blocked => Results.Conflict(new { message = "Cartão bloqueado para novas autorizações." }),
         DebitCardOutcome.NotFound => Results.NotFound(),
         _ => throw new InvalidOperationException("Resultado de autorização de cartão desconhecido.")
     };

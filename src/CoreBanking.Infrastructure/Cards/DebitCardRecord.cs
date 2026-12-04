@@ -6,6 +6,7 @@ public sealed class DebitCardRecord
     public Guid AccountId { get; set; }
     public string IdempotencyKey { get; set; } = null!;
     public DateTimeOffset CreatedAt { get; set; }
+    public bool IsBlocked { get; set; }
 }
 
 public sealed class DebitAuthorization

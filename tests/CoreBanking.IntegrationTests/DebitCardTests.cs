@@ -31,6 +31,139 @@ public sealed class DebitCardTests : IAsyncLifetime
     public async Task DisposeAsync() => await postgres.DisposeAsync();
 
     [Fact]
+    public async Task BlockedCard_RejectsNewPurchases_ButAllowsReplaysAndFinalization()
+    {
+        using var api = CreateApi();
+        using var client = api.CreateClient();
+        var account = await LoadTestHelpers.CreateAccountAsync(client);
+        await DepositAsync(client, account, 1000);
+        using var issued = await PostAsync(client, "/api/v1/debit-cards", "issue", new { accountId = account });
+        var card = (await issued.Content.ReadFromJsonAsync<DebitCardResult>())!;
+        Assert.False(card.IsBlocked);
+        var path = $"/api/v1/debit-cards/{card.Id}";
+        using var purchase = await PostAsync(client, $"{path}/authorizations", "purchase", new { amountMinor = 250 });
+        var authorization = (await purchase.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!;
+        using var purchaseToSettle = await PostAsync(client, $"{path}/authorizations", "settle", new { amountMinor = 150 });
+        var settlementAuthorization = (await purchaseToSettle.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!;
+        using var insufficient = await PostAsync(client, $"{path}/authorizations", "insufficient", new { amountMinor = 2000 });
+        var insufficientAuthorization = (await insufficient.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!;
+
+        using var blocked = await client.PostAsync($"{path}/block", null);
+        using var repeatedBlock = await client.PostAsync($"{path}/block", null);
+        Assert.Equal(HttpStatusCode.OK, blocked.StatusCode);
+        Assert.True((await blocked.Content.ReadFromJsonAsync<DebitCardResult>())!.IsBlocked);
+        Assert.True((await repeatedBlock.Content.ReadFromJsonAsync<DebitCardResult>())!.IsBlocked);
+        using var repeatedIssue = await PostAsync(client, "/api/v1/debit-cards", "issue", new { accountId = account });
+        Assert.True((await repeatedIssue.Content.ReadFromJsonAsync<DebitCardResult>())!.IsBlocked);
+        using var replay = await PostAsync(client, $"{path}/authorizations", "purchase", new { amountMinor = 250 });
+        Assert.Equal(HttpStatusCode.Created, replay.StatusCode);
+        Assert.Equal(authorization.Id, (await replay.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!.Id);
+        using var insufficientReplay = await PostAsync(client, $"{path}/authorizations", "insufficient", new { amountMinor = 2000 });
+        Assert.Equal(HttpStatusCode.Conflict, insufficientReplay.StatusCode);
+        Assert.Equal(insufficientAuthorization.Id, (await insufficientReplay.Content.ReadFromJsonAsync<DebitAuthorizationResult>())!.Id);
+        using var denied = await PostAsync(client, $"{path}/authorizations", "new", new { amountMinor = 100 });
+        Assert.Equal(HttpStatusCode.Conflict, denied.StatusCode);
+        using var cancellation = await client.PostAsync($"/api/v1/debit-authorizations/{authorization.Id}/cancel", null);
+        Assert.Equal(HttpStatusCode.OK, cancellation.StatusCode);
+        using var settlement = await client.PostAsync($"/api/v1/debit-authorizations/{settlementAuthorization.Id}/settle", null);
+        Assert.Equal(HttpStatusCode.OK, settlement.StatusCode);
+        Assert.Equal(850, await BalanceAsync(client, account));
+        using var unblocked = await client.PostAsync($"{path}/unblock", null);
+        using var repeatedUnblock = await client.PostAsync($"{path}/unblock", null);
+        Assert.False((await unblocked.Content.ReadFromJsonAsync<DebitCardResult>())!.IsBlocked);
+        Assert.Equal(HttpStatusCode.OK, repeatedUnblock.StatusCode);
+        using var accepted = await PostAsync(client, $"{path}/authorizations", "new", new { amountMinor = 100 });
+        Assert.Equal(HttpStatusCode.Created, accepted.StatusCode);
+        await using var db = CreateContext();
+        Assert.Equal(1, await AuditCountAsync(db, card.Id, "CardBlock"));
+        Assert.Equal(1, await AuditCountAsync(db, card.Id, "CardUnblock"));
+        await LoadTestHelpers.AssertLedgerAsync(db);
+        await Assert.ThrowsAsync<PostgresException>(() => db.GetService<IMigrator>().MigrateAsync("20261201095000_AddCustomerAccess"));
+    }
+
+    [Fact]
+    public async Task AuthorizationWaitsForConcurrentBlock_AndIsRejectedAfterCommit()
+    {
+        using var api = CreateApi();
+        using var client = api.CreateClient();
+        var account = await LoadTestHelpers.CreateAccountAsync(client);
+        await DepositAsync(client, account, 1000);
+        using var issued = await PostAsync(client, "/api/v1/debit-cards", "issue", new { accountId = account });
+        var card = (await issued.Content.ReadFromJsonAsync<DebitCardResult>())!;
+        await using var db = CreateContext();
+        await db.Database.OpenConnectionAsync();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE FUNCTION pause_card_block() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(781123); RETURN NEW; END $$;
+            CREATE TRIGGER pause_card_block AFTER UPDATE ON "DebitCards"
+                FOR EACH ROW EXECUTE FUNCTION pause_card_block();
+            SELECT pg_advisory_lock(781123);
+            """);
+        var block = client.PostAsync($"/api/v1/debit-cards/{card.Id}/block", null);
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!await db.Database.SqlQuery<bool>($"""
+            SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted) AS "Value"
+            """).SingleAsync())
+        {
+            if (block.IsCompleted) throw new InvalidOperationException("O bloqueio terminou antes de adquirir a trava.");
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("O bloqueio não chegou à trava de teste.");
+            await Task.Delay(50);
+        }
+        var authorization = PostAsync(client, $"/api/v1/debit-cards/{card.Id}/authorizations", "concurrent", new { amountMinor = 100 });
+        deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!await db.Database.SqlQuery<bool>($"""
+            SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                AND wait_event <> 'advisory' AND query LIKE '%DebitCards%') AS "Value"
+            """).SingleAsync())
+        {
+            if (authorization.IsCompleted) throw new InvalidOperationException("A autorização não aguardou o bloqueio.");
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("A autorização não chegou à trava do cartão.");
+            await Task.Delay(50);
+        }
+        await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_unlock(781123);");
+        using var blockResult = await block;
+        using var authorizationResult = await authorization;
+        Assert.Equal(HttpStatusCode.OK, blockResult.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, authorizationResult.StatusCode);
+        Assert.Empty(await db.DebitAuthorizations.ToListAsync());
+        Assert.Equal(1000, await BalanceAsync(client, account));
+        await LoadTestHelpers.AssertLedgerAsync(db);
+    }
+
+    [Fact]
+    public async Task BlockAuditFailure_RollsBackCardState()
+    {
+        using var api = CreateApi();
+        using var client = api.CreateClient();
+        var account = await LoadTestHelpers.CreateAccountAsync(client);
+        using var issued = await PostAsync(client, "/api/v1/debit-cards", "issue", new { accountId = account });
+        var card = (await issued.Content.ReadFromJsonAsync<DebitCardResult>())!;
+        await using var db = CreateContext();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE FUNCTION reject_card_block_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN IF NEW."Action" = 'CardBlock' THEN RAISE EXCEPTION 'blocked audit'; END IF; RETURN NEW; END $$;
+            CREATE TRIGGER reject_card_block_audit BEFORE INSERT ON "OperationAuditEvents"
+                FOR EACH ROW EXECUTE FUNCTION reject_card_block_audit();
+            """);
+        using var response = await client.PostAsync($"/api/v1/debit-cards/{card.Id}/block", null);
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.False((await client.GetFromJsonAsync<DebitCardResult>($"/api/v1/debit-cards/{card.Id}"))!.IsBlocked);
+    }
+
+    [Fact]
+    public async Task BlockingMigration_RollsBackAndReappliesWhenNoHistoryExists()
+    {
+        await using var db = CreateContext();
+        await db.GetService<IMigrator>().MigrateAsync("20261201095000_AddCustomerAccess");
+        await db.Database.MigrateAsync();
+        using var api = CreateApi();
+        using var client = api.CreateClient();
+        var account = await LoadTestHelpers.CreateAccountAsync(client);
+        using var issued = await PostAsync(client, "/api/v1/debit-cards", "issue", new { accountId = account });
+        Assert.False((await issued.Content.ReadFromJsonAsync<DebitCardResult>())!.IsBlocked);
+    }
+
+    [Fact]
     public async Task AuthorizationAndSettlement_AreIdempotentAndAudited()
     {
         using var api = CreateApi();

@@ -204,7 +204,7 @@ Em OIDC, os vínculos identificam uma conta ou um cliente pelo par exato `iss` e
 
 Clientes e contas preexistentes não recebem vínculos automáticos. A migration `20261201095000_AddCustomerAccess` deve ser aplicada antes de executar esta versão; foi aplicada ao banco local compartilhado em 01/12/2026 após backup restaurado e migration testada em cópia isolada. Em OIDC, clientes históricos sem vínculo ficam inacessíveis para consulta e abertura de conta até concessão administrativa explícita. Os vínculos de conta existentes não são alterados. Antes de migrar outras bases, faça backup e teste sua restauração, revise e aprove os vínculos históricos e coordene a substituição de todas as instâncias antigas, que ainda expõem clientes globalmente. Não infira identidades automaticamente. O plano e os riscos de reversão estão em [DEVELOPMENT_FLOW.md](./DEVELOPMENT_FLOW.md#isolamento-oidc-de-clientes).
 
-Na base local compartilhada, os quatro clientes históricos foram vinculados ao `operador-ficticio` do Keycloak local em 01/12/2026, após aprovação, backup e teste em cópia restaurada. As concessões foram auditadas e não criaram vínculos de conta. A API não foi colocada automaticamente em modo OIDC; a troca de modo continua exigindo corte coordenado. Preserve e restaure o banco do Keycloak junto com o bancário: recriar o realm ou o usuário pode mudar o emissor ou o `sub` e invalidar os vínculos existentes.
+Na base local compartilhada, os quatro clientes e as quatro contas históricas foram vinculados ao `operador-ficticio` do Keycloak local, após aprovação, backup e testes em cópia restaurada. As concessões de cliente e de conta foram auditadas separadamente. A API não foi colocada automaticamente em modo OIDC; a troca de modo continua exigindo corte coordenado. Preserve e restaure o banco do Keycloak junto com o bancário: recriar o realm ou o usuário pode mudar o emissor ou o `sub` e invalidar os vínculos existentes.
 
 Um administrador pode conceder ou revogar um vínculo, inclusive o próprio, sem vínculo prévio com o recurso:
 
@@ -585,6 +585,8 @@ A duração efetiva superou a mínima no segundo cenário porque o teste aguardo
 | `POST` | `/api/v1/pix/operations/{id}/retry` | Reprocessar operação em revisão |
 | `POST` | `/api/v1/debit-cards` | Emitir cartão fictício para `accountId` |
 | `GET` | `/api/v1/debit-cards/{id}` | Consultar cartão fictício |
+| `POST` | `/api/v1/debit-cards/{id}/block` | Bloquear novas autorizações |
+| `POST` | `/api/v1/debit-cards/{id}/unblock` | Desbloquear novas autorizações |
 | `POST` | `/api/v1/debit-cards/{id}/authorizations` | Reservar valor em centavos (`amountMinor`) |
 | `GET` | `/api/v1/debit-authorizations/{id}` | Consultar autorização e lançamentos |
 | `GET` | `/api/v1/debit-authorizations/pending?accountId={id}` | Listar reservas abertas da conta, com cursor opcional |
@@ -595,9 +597,11 @@ Clientes, contas, depósitos, transferências, cartões e autorizações de déb
 
 ### Cartão de débito fictício
 
-O cartão é apenas um identificador associado à conta: não cria nem armazena número de cartão, CVV, validade, bandeira ou dados reais. Não há rede de pagamento, tarifas, fatura, crédito, bloqueio de cartão ou estorno de uma liquidação. O valor da autorização é inteiro em centavos, de 1 a 99.999.999.999.999.999.
+O cartão é apenas um identificador associado à conta: não cria nem armazena número de cartão, CVV, validade, bandeira ou dados reais. Não há rede de pagamento, tarifas, fatura, crédito ou estorno de uma liquidação. O valor da autorização é inteiro em centavos, de 1 a 99.999.999.999.999.999.
 
 Emissão e autorização exigem `Idempotency-Key` de 1 a 128 caracteres, sem espaços nas extremidades, com escopos independentes por conta e tipo de operação. Repetir a emissão retorna o mesmo cartão; repetir uma autorização com mesmo cartão e valor retorna a mesma operação e seu estado atual. Reutilizar a chave de autorização para outro cartão ou valor retorna `409`. Saldo insuficiente é persistido como `InsufficientFunds`, retorna `409` e continua recusado em replays mesmo se o saldo mudar; use uma nova chave para uma nova tentativa.
+
+O campo `isBlocked` informa o bloqueio temporário. `block` e `unblock` não aceitam corpo, são idempotentes e, em OIDC, exigem perfil `financeiro` e vínculo com a conta. Mudanças efetivas são auditadas como `CardBlock` ou `CardUnblock`; repetições não geram eventos. Novas autorizações em cartão bloqueado retornam `409` sem persistir a tentativa: a mesma chave pode ser usada após desbloqueio. Replays de autorizações existentes preservam o resultado, e reservas anteriores ainda podem ser liquidadas ou canceladas. O bloqueio não é cancelamento definitivo nem reproduz todas as regras dos produtos reais.
 
 Uma autorização aprovada fica `Authorized` e transfere o valor disponível para uma conta contábil interna de reserva. `settle` movimenta toda a reserva para compensação fictícia e `cancel` devolve todo o valor à conta; ambos não aceitam corpo. Repetir a mesma finalização retorna o estado existente, sem novos lançamentos; a ação oposta ou a finalização de saldo insuficiente retorna `409`. Em concorrência, somente uma finalização é aplicada. Cada mudança efetiva e seu evento de auditoria são transacionais.
 
@@ -621,7 +625,26 @@ Uma autorização aprovada fica `Authorized` e transfere o valor disponível par
 4. Consulte novamente a autorização, o saldo e o extrato. Confirme estado `Settled` ou `Cancelled`, `finalizationEntryId` e lançamento balanceado usando a mesma consulta. A mesma finalização pode ser repetida sem novo lançamento; a ação oposta retorna `409`. Em concorrência, confira o estado final, pois outra requisição pode ter finalizado primeiro.
 5. Consulte a auditoria pelo ID da autorização usando a consulta da seção **Auditoria operacional**: alterações efetivas geram `CardAuthorize` e `CardSettle` ou `CardCancel`. Repetições idempotentes não criam novo evento. Com autenticação local desativada, o ator é `LocalAnonymous`, sem identificação individual; use OIDC para identificar o executor.
 
-A migration `AddDebitCard` foi aplicada ao banco local em 27/11/2026 e `AddPendingDebitAuthorizationIndex` em 01/12/2026, ambas após backup validado. As migrations não são aplicadas automaticamente ao iniciar a API.
+A migration `AddDebitCard` foi aplicada ao banco local em 27/11/2026 e `AddPendingDebitAuthorizationIndex` em 01/12/2026, ambas após backup validado. `AddDebitCardBlocking` foi aplicada ao banco compartilhado em 04/12/2026 após backup restaurado e teste do script em cópia isolada. A migration prepara o banco, mas o bloqueio só é aplicado pelas instâncias atualizadas da API; versões anteriores não o impõem. Não reverta essa migration se houver cartões bloqueados ou auditoria de bloqueio/desbloqueio: a reversão é recusada para preservar o histórico. As migrations não são aplicadas automaticamente ao iniciar a API.
+
+#### Referências de mercado
+
+A amostra abaixo reúne dez produtos ou serviços de cartão brasileiros, **sem ordem de popularidade**: não foi encontrada fonte pública comparável que comprove os dez mais utilizados. As fontes descrevem produtos reais, frequentemente de crédito, e suas regras podem mudar; não são especificações deste cartão fictício.
+
+| Referência | Funcionalidade documentada |
+| --- | --- |
+| [Nubank virtual](https://comunidade.nubank.com.br/duvidas/post/como-ativar-ou-bloquear-o-cartao-virtual-oGVkYAWDoxn58y0) | Ativação e bloqueio do cartão virtual |
+| [Itaú](https://www.itau.com.br/atendimento-itau/para-voce/cartao-de-credito/como-faco-para-bloquear-cartao-de-credito-debito-ou-multiplo) | Bloqueio de cartão de crédito, débito ou múltiplo |
+| [Ourocard-e](https://www.bb.com.br/site/pra-voce/cartoes-de-credito/ourocard-e/) | Cartões virtuais com limite, validade e quantidade de transações configuráveis |
+| [Cartões CAIXA](https://www.caixa.gov.br/atendimento/aplicativos/app-cartoes/perguntas-frequentes/Paginas/default.aspx) | Bloqueio temporário; a fonte ressalva a função débito de cartões múltiplos |
+| [Santander](https://www.santander.com.br/seguranca/bloqueio-imediato) | Bloqueio de cartão físico e online |
+| [Bradesco virtual](https://banco.bradesco/html/classic/produtos-servicos/cartoes/cartaovirtual/) | Número virtual para compras online e fatura compartilhada |
+| [Inter virtual](https://ajuda.inter.co/cartao/como-bloquear-meu-cartao-virtual) | Bloqueio independente do físico; recorrências seguem regras próprias |
+| [C6 Bank](https://ajuda.c6bank.com.br/s/article/Como-realizar-o-bloqueio-tempor%C3%A1rio-do-cart%C3%A3o) | Bloqueio temporário de cartão físico ou virtual |
+| [Mercado Pago](https://www.mercadopago.com.br/blog/bloquear-cartao-mercado-pago-app-perda) | Desativação e reativação de cartão |
+| [PicPay Card](https://meajuda.picpay.com/hc/pt-br/articles/4412135764371-Como-bloquear-ou-desbloquear-meu-PicPay-Card-temporariamente) | Bloqueio temporário físico ou virtual |
+
+O bloqueio de novas autorizações é o primeiro incremento aprovado. Limites por cartão, cartões virtuais independentes, recorrência e funcionalidades de crédito dependem de desenho e aprovação próprios.
 
 ### Extrato contábil
 

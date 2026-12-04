@@ -107,6 +107,8 @@ public sealed class AuthorizationTests
             (HttpMethod.Post, "/api/v1/deposits", "financeiro"),
             (HttpMethod.Post, "/api/v1/pix/operations", "financeiro"),
             (HttpMethod.Post, "/api/v1/debit-cards", "financeiro"),
+            (HttpMethod.Post, $"/api/v1/debit-cards/{id}/block", "financeiro"),
+            (HttpMethod.Post, $"/api/v1/debit-cards/{id}/unblock", "financeiro"),
             (HttpMethod.Post, $"/api/v1/debit-cards/{id}/authorizations", "financeiro"),
             (HttpMethod.Post, $"/api/v1/debit-authorizations/{id}/settle", "financeiro"),
             (HttpMethod.Post, $"/api/v1/debit-authorizations/{id}/cancel", "financeiro"),

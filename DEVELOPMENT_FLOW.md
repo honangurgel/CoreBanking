@@ -138,7 +138,7 @@ Este documento define a sequência de implementação do CoreBanking. O objetivo
 
 **Situação:** implementado e integrado à main; migration aplicada ao banco local compartilhado. O corte da aplicação exige implantação coordenada. Versões anteriores permitem que `operador` consulte qualquer cliente conhecido e abra uma conta para ele. Os vínculos de conta existentes restringem as operações associadas à conta, mas não substituem os novos vínculos de cliente.
 
-O Keycloak local usa armazenamento persistente separado e possui identidades fictícias de operador e administrador. A configuração e o login PKCE foram validados. Em 01/12/2026, após autorização, backup e teste em cópia restaurada, os quatro clientes históricos foram vinculados ao operador por API OIDC; quatro auditorias foram confirmadas e não houve concessões de conta. O ledger permaneceu consistente. A API não foi mudada automaticamente para OIDC; o corte continua exigindo os cuidados abaixo.
+O Keycloak local usa armazenamento persistente separado e possui identidades fictícias de operador e administrador. A configuração e o login PKCE foram validados. Após autorização, backups e testes em cópias restauradas, os quatro clientes e as quatro contas históricas foram vinculados ao operador por API OIDC; as concessões foram auditadas separadamente e o ledger permaneceu consistente. A API não foi mudada automaticamente para OIDC; o corte continua exigindo os cuidados abaixo.
 
 **Modelo:** manter um vínculo explícito por cliente e pelo par exato `(iss, sub)` do access token validado, independente dos vínculos de conta. Reutilizar a validação de identidade e o padrão de auditoria e revogação já utilizados nas contas. Permissões de cliente não concedem automaticamente acesso às contas existentes; vínculos de conta também não concedem consulta ou abertura de conta para o cliente. Perfis continuam independentes. Isso limita o acesso por identidade, mas não constitui isolamento de tenants nem protege acesso direto ao banco.
 
@@ -185,7 +185,7 @@ O modo `Disabled` deve continuar limitado ao desenvolvimento local, sem gestão 
 Ordem sugerida:
 
 1. Extrato paginado e consultas operacionais. **Status:** extrato contábil por conta e listagem paginada de autorizações de cartão abertas, ambas com escopo de conta, implementados; outras consultas operacionais permanecem pendentes.
-2. Cartão de débito/crédito virtual, autorização e fatura simuladas. **Status:** débito fictício com reserva sem expiração automática, liquidação integral ou cancelamento manual, idempotência e auditoria. Crédito, fatura, bloqueio e estorno de liquidação permanecem pendentes. A migration foi testada em banco temporário e aplicada ao banco local de desenvolvimento após backup validado.
+2. Cartão de débito/crédito virtual, autorização e fatura simuladas. **Status:** débito fictício com reserva sem expiração automática, liquidação integral ou cancelamento manual, idempotência, auditoria e bloqueio temporário de novas autorizações. Crédito, fatura e estorno de liquidação permanecem pendentes. A migration de bloqueio foi aplicada ao banco compartilhado em 04/12/2026 após autorização, backup restaurado e teste do script em cópia isolada. A aplicação da migration não atualiza as instâncias da API; versões antigas não impõem o bloqueio.
 3. Empréstimos fictícios, cronograma de parcelas e pagamentos.
 4. Poupança, investimentos e seguros apenas como simulações didáticas.
 

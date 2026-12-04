@@ -130,11 +130,11 @@ namespace CoreBanking.Infrastructure.Migrations
                     b.HasIndex("AccountId", "IdempotencyKey")
                         .IsUnique();
 
+                    b.HasIndex("CardId", "AccountId");
+
                     b.HasIndex("AccountId", "Status", "CreatedAt", "Id")
                         .HasDatabaseName("IX_DebitAuthorizations_Account_Status_CreatedAt_Id")
                         .HasFilter("\"Status\" = 'Authorized'");
-
-                    b.HasIndex("CardId", "AccountId");
 
                     b.ToTable("DebitAuthorizations", null, t =>
                         {
@@ -160,6 +160,11 @@ namespace CoreBanking.Infrastructure.Migrations
                         .IsRequired()
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");
+
+                    b.Property<bool>("IsBlocked")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
 
                     b.HasKey("Id");
 
